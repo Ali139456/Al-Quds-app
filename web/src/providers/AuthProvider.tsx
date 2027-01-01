@@ -1,7 +1,7 @@
 'use client';
 
 import { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, SESSION_EXPIRED_EVENT, USER_STORAGE_KEY } from '@/lib/api';
 import type { User } from '@/lib/types';
 
 type AuthContextType = {
@@ -13,72 +13,55 @@ type AuthContextType = {
 };
 
 const AuthContext = createContext<AuthContextType | null>(null);
-const STORAGE_KEY = 'alquds_web_user';
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
+  const logout = useCallback(() => {
+    localStorage.removeItem(USER_STORAGE_KEY);
+    setUser(null);
+  }, []);
+
   useEffect(() => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) setUser(JSON.parse(raw));
+      // Accounts saved by older versions of the site have no login token.
+      const stored = JSON.parse(localStorage.getItem(USER_STORAGE_KEY) || 'null');
+      if (stored?.token) setUser(stored);
+      else localStorage.removeItem(USER_STORAGE_KEY);
     } catch {}
     setIsLoading(false);
-  }, []);
+    window.addEventListener(SESSION_EXPIRED_EVENT, logout);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, logout);
+  }, [logout]);
 
-  const persist = useCallback(async (u: User) => {
-    setUser(u);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(u));
+  const startSession = useCallback(async (path: string, body: object) => {
     try {
-      await apiFetch('/api/users', {
-        method: 'POST',
-        body: JSON.stringify({ id: u.id, email: u.email, name: u.name, phone: u.phone }),
-      });
-    } catch {}
-  }, []);
-
-  const login = useCallback(async (email: string, password: string) => {
-    try {
-      const backendUser = await apiFetch<User>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
-      });
-      await persist({ ...backendUser, role: backendUser.role || 'customer' });
+      const next = await apiFetch<User>(path, { method: 'POST', body: JSON.stringify(body) });
+      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(next));
+      setUser(next);
       return { ok: true };
-    } catch {
-      if (password !== '123456') return { ok: false, error: 'Invalid email or password' };
-      const u: User = {
-        id: `user_${Date.now()}`,
-        email: email.trim().toLowerCase(),
-        name: email.split('@')[0],
-        role: 'customer',
-      };
-      await persist(u);
-      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : 'Could not reach server' };
     }
-  }, [persist]);
+  }, []);
 
-  const register = useCallback(
-    async (name: string, email: string, phone: string, password: string) => {
-      if (password.length < 6) return { ok: false, error: 'Password at least 6 characters' };
-      const u: User = {
-        id: `user_${Date.now()}`,
-        email: email.trim().toLowerCase(),
-        name: name.trim(),
-        phone: phone.trim() || undefined,
-        role: 'customer',
-      };
-      await persist(u);
-      return { ok: true };
-    },
-    [persist]
+  const login = useCallback(
+    (email: string, password: string) =>
+      startSession('/api/auth/login', { email: email.trim().toLowerCase(), password }),
+    [startSession]
   );
 
-  const logout = useCallback(() => {
-    setUser(null);
-    localStorage.removeItem(STORAGE_KEY);
-  }, []);
+  const register = useCallback(
+    (name: string, email: string, phone: string, password: string) =>
+      startSession('/api/auth/register', {
+        name: name.trim(),
+        email: email.trim().toLowerCase(),
+        phone: phone.trim(),
+        password,
+      }),
+    [startSession]
+  );
 
   return (
     <AuthContext.Provider value={{ user, isLoading, login, register, logout }}>

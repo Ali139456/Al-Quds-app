@@ -1,7 +1,10 @@
 /**
  * OTP send/verify for phone login and admin rider onboarding.
- * Demo mode: OTP is logged to console and returned in API responses.
+ * No SMS provider is connected: the admin dashboard shows the code. OTP_DEMO_MODE=1 also
+ * returns login codes to the app, so anyone can log in with any number. Testing only.
  */
+
+const crypto = require('crypto');
 
 const OTP_TTL_MINUTES = 10;
 
@@ -18,40 +21,35 @@ function isValidPhone(phone) {
 }
 
 function generateOtp() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 function createOtpService(db) {
-  const { run, getParams } = db;
+  const { run, get } = db;
 
-  function sendOtp(phone, purpose) {
+  async function sendOtp(phone, purpose) {
     const normalized = normalizePhone(phone);
     if (!isValidPhone(normalized)) {
       throw new Error('Enter a valid Pakistani mobile number (e.g. 03001234567)');
     }
     const code = generateOtp();
-    run('DELETE FROM otp_codes WHERE phone = ? AND purpose = ?', [normalized, purpose]);
-    run(
-      `INSERT INTO otp_codes (phone, code, purpose, expires_at) VALUES (?, ?, ?, datetime('now', '+${OTP_TTL_MINUTES} minutes'))`,
+    await run('DELETE FROM otp_codes WHERE phone = ? AND purpose = ?', [normalized, purpose]);
+    await run(
+      `INSERT INTO otp_codes (phone, code, purpose, expires_at) VALUES (?, ?, ?, now() + interval '${OTP_TTL_MINUTES} minutes')`,
       [normalized, code, purpose]
     );
-    console.log(`[OTP] ${purpose} → ${normalized}: ${code}`);
     return { phone: normalized, code, expiresInMinutes: OTP_TTL_MINUTES };
   }
 
-  function verifyOtp(phone, code, purpose) {
+  async function verifyOtp(phone, code, purpose) {
     const normalized = normalizePhone(phone);
     const entered = String(code || '').trim();
     if (!entered) return null;
-    const row = getParams(
-      `SELECT id FROM otp_codes
-       WHERE phone = ? AND purpose = ? AND code = ? AND expires_at > datetime('now')
-       ORDER BY id DESC LIMIT 1`,
+    const used = await run(
+      'DELETE FROM otp_codes WHERE phone = ? AND purpose = ? AND code = ? AND expires_at > now()',
       [normalized, purpose, entered]
     );
-    if (!row) return null;
-    run('DELETE FROM otp_codes WHERE id = ?', [row.id]);
-    return normalized;
+    return used ? normalized : null;
   }
 
   return { normalizePhone, isValidPhone, sendOtp, verifyOtp };

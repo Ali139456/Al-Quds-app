@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { useRouter, useSegments } from 'expo-router';
 import { useAuth } from '@/contexts/AuthContext';
 import { getRiderModeActive } from '@/utils/storage';
@@ -8,18 +8,9 @@ export function RoleGate({ children }: { children: React.ReactNode }) {
   const { user, isLoading } = useAuth();
   const segments = useSegments();
   const router = useRouter();
-  const [riderMode, setRiderMode] = useState(false);
-  const [riderModeLoaded, setRiderModeLoaded] = useState(false);
 
   useEffect(() => {
-    getRiderModeActive().then((active) => {
-      setRiderMode(active);
-      setRiderModeLoaded(true);
-    });
-  }, [user?.id]);
-
-  useEffect(() => {
-    if (isLoading || !riderModeLoaded) return;
+    if (isLoading) return;
     const root = segments[0];
     const inAuth = root === 'auth';
     if (inAuth || !user) return;
@@ -33,10 +24,16 @@ export function RoleGate({ children }: { children: React.ReactNode }) {
     }
 
     // App reopen always lands on customer app unless rider logged in this session.
-    if (isRider && inRider && !riderMode) {
-      router.replace('/(tabs)/');
-    }
-  }, [user, isLoading, segments, router, riderMode, riderModeLoaded]);
+    // Read it now: login saves it just before opening the rider screens.
+    if (!isRider || !inRider) return;
+    let cancelled = false;
+    getRiderModeActive().then((active) => {
+      if (!cancelled && !active) router.replace('/(tabs)/');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isLoading, segments, router]);
 
   return <>{children}</>;
 }

@@ -3504,8 +3504,8 @@
       </div>
       <p class="sub">Sign in to manage orders and menu</p>
       <form id="loginForm">
-        <input type="email" id="email" placeholder="Email" value="admin@alquds.local" required />
-        <input type="password" id="password" placeholder="Password" value="admin123" required />
+        <input type="email" id="email" placeholder="Email" autocomplete="username" required />
+        <input type="password" id="password" placeholder="Password" autocomplete="current-password" required />
         <button type="submit">Sign in</button>
       </form>
       <p id="loginError" class="error hidden"></p>
@@ -4369,6 +4369,17 @@
     // Always use the same host that serves this admin page (local or Railway production).
     const API = window.location.origin;
     let token = localStorage.getItem('adminToken');
+
+    // Send the admin login with every API call, and return to the login page when it expires.
+    const browserFetch = window.fetch.bind(window);
+    window.fetch = async (url, options = {}) => {
+      if (!token || !String(url).startsWith(API + '/api/')) return browserFetch(url, options);
+      const headers = new Headers(options.headers);
+      headers.set('Authorization', 'Bearer ' + token);
+      const res = await browserFetch(url, { ...options, headers });
+      if (res.status === 401 && token) logout();
+      return res;
+    };
 
     function applyAdminTheme(theme) {
       const next = theme === 'light' ? 'light' : 'dark';
@@ -5877,7 +5888,7 @@
         if (!r.ok) throw new Error(data.error || 'Failed to send OTP');
         hint.style.display = 'block';
         hint.textContent = data.demoOtp
-          ? 'Demo OTP (shown here instead of SMS): ' + data.demoOtp + ' — valid ' + (data.expiresInMinutes || 10) + ' min'
+          ? 'Rider code: ' + data.demoOtp + ' — valid ' + (data.expiresInMinutes || 10) + ' min'
           : 'OTP sent to ' + (data.phone || phone);
       } catch (e) {
         alert(e.message || 'Failed to send OTP');
@@ -5909,7 +5920,7 @@
         document.getElementById('riderOtp').value = '';
         document.getElementById('riderOtpHint').style.display = 'none';
         loadRiders();
-        alert('Rider created. They can log in with phone ' + data.phone + ' + OTP.');
+        alert('Rider created. They can log in with phone ' + data.phone + '. Their login code will show on this page.');
       } catch (e) {
         alert(e.message || 'Failed to create rider');
       }
@@ -5940,6 +5951,7 @@
             <article class="user-card">
               <h3>${esc(u.name || 'Rider')}</h3>
               <div class="meta">Phone: ${esc(u.phone || '-')}</div>
+              ${u.login_code ? '<div class="meta"><strong>Login code: ' + esc(u.login_code) + '</strong></div>' : ''}
               <div class="meta">${u.phone_verified ? '✓ Verified' : 'Not verified'} · ID: ${esc(u.id)}</div>
               <div class="menu-row-actions" style="margin-top:10px">
                 ${deleteIconBtn('data-id="' + esc(u.id) + '" data-name="' + esc(u.name || u.phone) + '"', 'deleteRider(this.dataset.id, this.dataset.name)')}
@@ -7516,7 +7528,7 @@
       }
       let scheduledAt = null;
       if (scheduledRaw) {
-        scheduledAt = scheduledRaw.replace('T', ' ') + ':00';
+        scheduledAt = new Date(scheduledRaw).toISOString();
       }
       try {
         const r = await fetch(API + '/api/admin/notification-campaigns', {

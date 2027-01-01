@@ -2,18 +2,19 @@ import { useEffect, useRef } from 'react';
 import { AppState, Platform } from 'react-native';
 import * as Location from 'expo-location';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 import { useAuth } from '@/contexts/AuthContext';
 import { useRider } from '@/contexts/RiderContext';
 
 const BROADCAST_INTERVAL_MS = 8000;
 
-async function sendLocation(riderId: string, lat: number, lng: number): Promise<void> {
+async function sendLocation(lat: number, lng: number): Promise<void> {
   if (!API_BASE_URL) return;
   try {
-    await fetch(`${API_BASE_URL}/api/rider/location`, {
+    await apiFetch('/api/rider/location', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ riderId, latitude: lat, longitude: lng }),
+      body: JSON.stringify({ latitude: lat, longitude: lng }),
     });
   } catch (_) {}
 }
@@ -52,7 +53,7 @@ export function useRiderLocationBroadcast() {
 
     const broadcast = async () => {
       const coords = await getCurrentCoords();
-      if (coords) await sendLocation(user.id, coords.lat, coords.lng);
+      if (coords) await sendLocation(coords.lat, coords.lng);
     };
 
     broadcast();

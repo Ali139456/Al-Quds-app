@@ -8,6 +8,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { useAuth } from '@/contexts/AuthContext';
 import { useRider } from '@/contexts/RiderContext';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 import { formatPKR } from '@/constants/currency';
 import { Radius, Spacing } from '@/constants/Spacing';
 import { Typography } from '@/constants/Typography';
@@ -95,9 +96,7 @@ export default function RiderDeliveryDetail() {
     if (!id || !user || !API_BASE_URL) return;
     setLoading(true);
     try {
-      const res = await fetch(
-        `${API_BASE_URL}/api/rider/orders/${id}?riderId=${encodeURIComponent(user.id)}`
-      );
+      const res = await apiFetch(`/api/rider/orders/${id}`);
       if (res.ok) setOrder(await res.json());
     } catch (_) {
       toast.error('Could not load order', 'Error');

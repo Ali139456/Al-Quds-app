@@ -1,19 +1,11 @@
 /**
  * Admin broadcast notifications + scheduled deal alerts.
  */
-function createNotificationCampaigns({ run, all, getParams, pushService }) {
-  function ensureTable() {
-    // Created via migrations-v2.js
-  }
-
+function createNotificationCampaigns({ run, all, get, pushService }) {
   function listCampaigns() {
-    try {
-      return all(
-        'SELECT id, title, body, target, link, deal_id, scheduled_at, sent_at, status, recipient_count, created_at FROM notification_campaigns ORDER BY created_at DESC LIMIT 100'
-      );
-    } catch (_) {
-      return [];
-    }
+    return all(
+      'SELECT id, title, body, target, link, deal_id, scheduled_at, sent_at, status, recipient_count, created_at FROM notification_campaigns ORDER BY created_at DESC LIMIT 100'
+    );
   }
 
   async function sendCampaign(campaign) {
@@ -28,8 +20,8 @@ function createNotificationCampaigns({ run, all, getParams, pushService }) {
       campaign.body,
       data
     );
-    run(
-      'UPDATE notification_campaigns SET status = ?, sent_at = datetime(\'now\'), recipient_count = ? WHERE id = ?',
+    await run(
+      'UPDATE notification_campaigns SET status = ?, sent_at = now(), recipient_count = ? WHERE id = ?',
       ['sent', result.userCount, campaign.id]
     );
     return result;
@@ -43,10 +35,15 @@ function createNotificationCampaigns({ run, all, getParams, pushService }) {
       return { ok: false, error: 'Title and message required' };
     }
     const tgt = ['customers', 'riders', 'all'].includes(target) ? target : 'customers';
-    const schedule = scheduledAt ? String(scheduledAt).trim() : null;
-    const status = schedule ? 'pending' : 'sent';
+    let schedule = null;
+    if (scheduledAt) {
+      const when = new Date(scheduledAt);
+      if (Number.isNaN(when.getTime())) return { ok: false, error: 'Invalid schedule time' };
+      schedule = when.toISOString();
+    }
+    const status = schedule ? 'pending' : 'sending';
 
-    run(
+    await run(
       `INSERT INTO notification_campaigns (id, title, body, target, link, deal_id, scheduled_at, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [id, trimmedTitle, trimmedBody, tgt, link || '', dealId || null, schedule, status]
@@ -56,38 +53,38 @@ function createNotificationCampaigns({ run, all, getParams, pushService }) {
       return { ok: true, id, scheduled: true };
     }
 
-    const campaign = getParams('SELECT * FROM notification_campaigns WHERE id = ?', [id]);
+    const campaign = await get('SELECT * FROM notification_campaigns WHERE id = ?', [id]);
     const result = await sendCampaign(campaign);
     return { ok: true, id, sent: true, ...result };
   }
 
   async function processScheduledCampaigns() {
-    let rows = [];
-    try {
-      rows = all(
-        "SELECT * FROM notification_campaigns WHERE status = 'pending' AND scheduled_at IS NOT NULL AND datetime(scheduled_at) <= datetime('now')"
-      );
-    } catch (_) {
-      return 0;
-    }
-    for (const row of rows) {
-      await sendCampaign(row);
-    }
+    // Claiming the rows first keeps two running instances from sending the same campaign.
+    const rows = await all(
+      `UPDATE notification_campaigns SET status = 'sending'
+       WHERE status = 'pending' AND scheduled_at <= now() RETURNING *`
+    );
+    for (const row of rows) await sendCampaign(row);
     return rows.length;
   }
 
   function startScheduler(intervalMs = 60 * 1000) {
-    processScheduledCampaigns();
-    return setInterval(() => {
-      const n = processScheduledCampaigns();
-      if (n > 0) console.log(`  Notifications: sent ${n} scheduled campaign(s)`);
-    }, intervalMs);
+    const check = async () => {
+      try {
+        const n = await processScheduledCampaigns();
+        if (n > 0) console.log(`  Notifications: sent ${n} scheduled campaign(s)`);
+      } catch (err) {
+        console.error('Scheduled campaigns failed:', err.message);
+      }
+    };
+    check();
+    return setInterval(check, intervalMs);
   }
 
   function registerRoutes(app) {
-    app.get('/api/admin/notification-campaigns', (req, res) => {
+    app.get('/api/admin/notification-campaigns', async (req, res) => {
       try {
-        res.json(listCampaigns());
+        res.json(await listCampaigns());
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
@@ -104,12 +101,12 @@ function createNotificationCampaigns({ run, all, getParams, pushService }) {
       }
     });
 
-    app.delete('/api/admin/notification-campaigns/:id', (req, res) => {
+    app.delete('/api/admin/notification-campaigns/:id', async (req, res) => {
       try {
-        const row = getParams('SELECT id, status FROM notification_campaigns WHERE id = ?', [req.params.id]);
+        const row = await get('SELECT id, status FROM notification_campaigns WHERE id = ?', [req.params.id]);
         if (!row) return res.status(404).json({ error: 'Not found' });
-        if (row.status === 'sent') return res.status(400).json({ error: 'Cannot cancel sent campaign' });
-        run('UPDATE notification_campaigns SET status = ? WHERE id = ?', ['cancelled', req.params.id]);
+        if (row.status !== 'pending') return res.status(400).json({ error: 'Cannot cancel sent campaign' });
+        await run('UPDATE notification_campaigns SET status = ? WHERE id = ?', ['cancelled', req.params.id]);
         res.json({ ok: true });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });

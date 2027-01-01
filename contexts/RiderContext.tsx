@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import type { AppNotification, RiderOrder } from '@/types';
 import { useAuth } from '@/contexts/AuthContext';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 import { toast } from '@/contexts/ToastContext';
 
 export type CompletedOrdersParams = {
@@ -50,8 +51,8 @@ export function RiderProvider({ children }: { children: React.ReactNode }) {
     setIsLoading(true);
     try {
       const [ordersRes, notifRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/rider/orders?riderId=${encodeURIComponent(user.id)}`),
-        fetch(`${API_BASE_URL}/api/notifications?userId=${encodeURIComponent(user.id)}`),
+        apiFetch('/api/rider/orders'),
+        apiFetch('/api/notifications'),
       ]);
 
       if (ordersRes.ok) {
@@ -85,12 +86,12 @@ export function RiderProvider({ children }: { children: React.ReactNode }) {
       if (!user || !API_BASE_URL) {
         return { items: [], total: 0, page: 1, totalPages: 1 };
       }
-      const qs = new URLSearchParams({ riderId: user.id });
+      const qs = new URLSearchParams();
       if (params.search) qs.set('search', params.search);
       if (params.date) qs.set('date', params.date);
       if (params.page) qs.set('page', String(params.page));
       if (params.limit) qs.set('limit', String(params.limit));
-      const res = await fetch(`${API_BASE_URL}/api/rider/orders/completed?${qs.toString()}`);
+      const res = await apiFetch(`/api/rider/orders/completed?${qs.toString()}`);
       if (!res.ok) throw new Error('Failed to load completed orders');
       const data = await res.json();
       return {
@@ -107,7 +108,7 @@ export function RiderProvider({ children }: { children: React.ReactNode }) {
     async (orderId: string) => {
       if (!user || !API_BASE_URL) return { ok: false, error: 'Not logged in' };
       try {
-        const res = await fetch(`${API_BASE_URL}/api/rider/orders/${orderId}/accept`, {
+        const res = await apiFetch(`/api/rider/orders/${orderId}/accept`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ riderId: user.id }),
@@ -128,10 +129,10 @@ export function RiderProvider({ children }: { children: React.ReactNode }) {
     async (orderId: string, status: string) => {
       if (!user || !API_BASE_URL) return { ok: false, error: 'Not logged in' };
       try {
-        const res = await fetch(`${API_BASE_URL}/api/rider/orders/${orderId}/status`, {
+        const res = await apiFetch(`/api/rider/orders/${orderId}/status`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ riderId: user.id, status }),
+          body: JSON.stringify({ status }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) return { ok: false, error: data.error || 'Could not update status' };

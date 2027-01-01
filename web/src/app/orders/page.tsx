@@ -42,7 +42,7 @@ export default function OrdersPage() {
       return;
     }
     try {
-      const rows = await apiFetch<Record<string, unknown>[]>(`/api/orders?userId=${encodeURIComponent(user.id)}`);
+      const rows = await apiFetch<Record<string, unknown>[]>('/api/orders');
       const fromApi = rows.map(mapApiOrder);
       const byId = new Map<string, PastOrder>();
       for (const o of local) byId.set(o.id, o);

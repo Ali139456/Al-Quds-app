@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { LoyaltyInfo } from '@/types';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 import { useAuth } from '@/contexts/AuthContext';
 
 const DEFAULT: LoyaltyInfo = {
@@ -29,7 +30,7 @@ export function LoyaltyProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     try {
-      const res = await fetch(`${API_BASE_URL}/api/loyalty/${encodeURIComponent(user.id)}`);
+      const res = await apiFetch(`/api/loyalty/${encodeURIComponent(user.id)}`);
       if (res.ok) setLoyalty(await res.json());
     } catch (_) {}
   }, [user?.id]);

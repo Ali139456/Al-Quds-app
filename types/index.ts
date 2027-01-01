@@ -62,6 +62,8 @@ export interface User {
   phone?: string;
   dateOfBirth?: string;
   role?: UserRole;
+  /** Login token sent with API calls. */
+  token?: string;
 }
 
 export interface RiderOrderItem {

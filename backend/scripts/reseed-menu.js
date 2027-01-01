@@ -1,20 +1,14 @@
 /**
- * Force-sync menu_items from seed-menu.js (for existing DBs after menu PDF updates).
- * Usage: node scripts/reseed-menu.js
+ * Reset menu_items to seed-menu.js, replacing menu edits made in the admin dashboard.
+ * Usage: node scripts/reseed-menu.js   (needs DATABASE_URL)
  */
-const path = require('path');
-const { init } = require('../db/connection');
+const db = require('../db/connection');
 const { syncMenuFromSeed } = require('../db/sync-menu-from-seed');
 
-async function main() {
-  const { run, save } = await init();
-  const count = syncMenuFromSeed({ run, save });
-  console.log(`Menu reseeded: ${count} items active, old items marked out of stock.`);
-  console.log('DB path:', path.resolve(__dirname, '../data/alquds.db'));
-  process.exit(0);
-}
-
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+syncMenuFromSeed(db)
+  .then((count) => console.log(`Menu reseeded: ${count} items active, other items marked out of stock.`))
+  .catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  })
+  .finally(() => db.close());

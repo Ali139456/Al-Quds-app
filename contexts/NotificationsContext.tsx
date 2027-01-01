@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Platform } from 'react-native';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 import { useAuth } from '@/contexts/AuthContext';
 import { scheduleLocalNotification } from '@/services/notifications';
 
@@ -49,7 +50,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     }
     setIsLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/notifications?userId=${encodeURIComponent(user.id)}`);
+      const res = await apiFetch('/api/notifications');
       const data = await res.json();
       if (Array.isArray(data)) {
         const mapped = data.map(mapRow);
@@ -82,7 +83,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       if (!API_BASE_URL) return;
       setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: 1 } : n)));
       try {
-        await fetch(`${API_BASE_URL}/api/notifications/${id}/read`, { method: 'PATCH' });
+        await apiFetch(`/api/notifications/${id}/read`, { method: 'PATCH' });
       } catch {
         refreshNotifications();
       }
@@ -94,11 +95,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     if (!user?.id || !API_BASE_URL) return;
     setNotifications((prev) => prev.map((n) => ({ ...n, read: 1 })));
     try {
-      await fetch(`${API_BASE_URL}/api/notifications/read-all`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: user.id }),
-      });
+      await apiFetch('/api/notifications/read-all', { method: 'PATCH' });
     } catch {
       refreshNotifications();
     }

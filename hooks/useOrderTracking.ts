@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 
 export type OrderTrackingData = {
   orderId: string;
@@ -24,7 +25,7 @@ export function useOrderTracking(orderId: string | undefined, enabled: boolean) 
     if (!orderId || !API_BASE_URL || !enabled) return;
     setIsLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/orders/${orderId}/tracking`);
+      const res = await apiFetch(`/api/orders/${orderId}/tracking`);
       if (res.ok) {
         setTracking(await res.json());
       }

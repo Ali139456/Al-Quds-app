@@ -39,7 +39,7 @@ function formatQty(n) {
 }
 
 function createInventoryService(db) {
-  const { run, all, get, getParams, allParams } = db;
+  const { run, all, get, transaction } = db;
 
   function mapItemRow(r) {
     const quantity = Number(r.quantity) || 0;
@@ -56,53 +56,49 @@ function createInventoryService(db) {
     };
   }
 
-  function getRawRecipeRows(targetType, targetId) {
-    return allParams(
-      'SELECT inventory_item_id, amount, unit FROM recipe_ingredients WHERE target_type = ? AND target_id = ?',
-      [targetType, targetId]
-    );
+  /** Everything stock checks need, loaded once so they don't query per item. */
+  async function loadStockData(q = db) {
+    const items = await q.all('SELECT id, name, unit, quantity FROM inventory_items');
+    const recipes = await q.all('SELECT target_type, target_id, inventory_item_id, amount, unit FROM recipe_ingredients');
+    const deals = await q.all('SELECT id, title, menu_item_ids FROM deals');
+    const addons = await q.all('SELECT id, name FROM addons ORDER BY id');
+    const data = { items: new Map(items.map((i) => [i.id, i])), recipes: new Map(), deals: new Map(), addons };
+    for (const r of recipes) {
+      const key = r.target_type + ':' + r.target_id;
+      if (!data.recipes.has(key)) data.recipes.set(key, []);
+      data.recipes.get(key).push(r);
+    }
+    for (const d of deals) data.deals.set(d.id, { title: d.title, menuIds: parseJson(d.menu_item_ids) || [] });
+    return data;
+  }
+
+  function recipeOf(data, targetType, targetId) {
+    return data.recipes.get(targetType + ':' + targetId) || [];
+  }
+
+  /** Ingredients for one unit. A deal without its own recipe uses its menu items' recipes. */
+  function ingredientsOf(data, targetType, targetId, addonIds = []) {
+    const list = [...recipeOf(data, targetType, targetId)];
+    if (targetType === 'deal' && !list.length) {
+      for (const menuId of data.deals.get(targetId)?.menuIds || []) list.push(...recipeOf(data, 'menu_item', menuId));
+    }
+    for (const addonId of addonIds) list.push(...recipeOf(data, 'addon', addonId));
+    return list;
   }
 
   /** Per-unit ingredient needs in each inventory item's unit. */
-  function computePerUnitNeeds(targetType, targetId, addonIds = []) {
+  function computePerUnitNeeds(data, targetType, targetId, addonIds = []) {
     const needs = {};
-
-    function addIngredient(ing, multiplier) {
-      const inv = getParams('SELECT id, unit, quantity, name FROM inventory_items WHERE id = ?', [
-        ing.inventory_item_id,
-      ]);
-      if (!inv) return;
-      const perUnit = convertAmount(Number(ing.amount), ing.unit, inv.unit) * multiplier;
-      if (perUnit <= 0) return;
+    for (const ing of ingredientsOf(data, targetType, targetId, addonIds)) {
+      const inv = data.items.get(ing.inventory_item_id);
+      if (!inv) continue;
+      const perUnit = convertAmount(Number(ing.amount), ing.unit, inv.unit);
+      if (perUnit <= 0) continue;
       if (!needs[inv.id]) {
         needs[inv.id] = { inventoryItemId: inv.id, name: inv.name, unit: inv.unit, stock: Number(inv.quantity) || 0, perUnit: 0 };
       }
       needs[inv.id].perUnit += perUnit;
-      needs[inv.id].stock = Number(inv.quantity) || 0;
     }
-
-    function addTargetNeeds(type, id, multiplier = 1) {
-      const rows = getRawRecipeRows(type, id);
-      for (const ing of rows) addIngredient(ing, multiplier);
-    }
-
-    if (targetType === 'deal') {
-      const dealRows = getRawRecipeRows('deal', targetId);
-      if (dealRows.length) {
-        for (const ing of dealRows) addIngredient(ing, 1);
-      } else {
-        const deal = getParams('SELECT menu_item_ids FROM deals WHERE id = ?', [targetId]);
-        const menuIds = parseJson(deal?.menu_item_ids) || [];
-        for (const mid of menuIds) addTargetNeeds('menu_item', mid, 1);
-      }
-    } else {
-      addTargetNeeds(targetType, targetId, 1);
-    }
-
-    for (const addonId of addonIds) {
-      if (addonId) addTargetNeeds('addon', addonId, 1);
-    }
-
     return needs;
   }
 
@@ -154,53 +150,39 @@ function createInventoryService(db) {
     return { available: true, maxQty, reason: null, shortages };
   }
 
-  function getTargetAvailability(targetType, targetId, quantity = 1, addonIds = []) {
-    const needs = computePerUnitNeeds(targetType, targetId, addonIds);
-    return evaluateNeeds(needs, quantity);
+  function getTargetAvailability(data, targetType, targetId, quantity = 1, addonIds = []) {
+    return evaluateNeeds(computePerUnitNeeds(data, targetType, targetId, addonIds), quantity);
   }
 
-  function resolveTargetForFoodId(foodId) {
-    const deal = getParams('SELECT id FROM deals WHERE id = ?', [foodId]);
-    if (deal) return { targetType: 'deal', targetId: foodId };
-    return { targetType: 'menu_item', targetId: foodId };
+  function targetTypeOf(data, foodId) {
+    return data.deals.has(foodId) ? 'deal' : 'menu_item';
   }
 
-  function resolveAddonIdsFromOrderItem(item) {
-    const ids = [];
-    if (Array.isArray(item.addonIds)) {
-      item.addonIds.forEach((id) => id && ids.push(String(id)));
-    }
-    if (Array.isArray(item.addons)) {
-      item.addons.forEach((a) => {
-        if (typeof a === 'string') {
-          const row =
-            getParams('SELECT id FROM addons WHERE lower(name) = lower(?)', [a.trim()]) ||
-            getParams('SELECT id FROM addons WHERE name LIKE ?', ['%' + a.trim() + '%']);
-          if (row) ids.push(row.id);
-        } else if (a && a.id) {
-          ids.push(String(a.id));
-        }
-      });
-    } else if (typeof item.addons === 'string' && item.addons.trim()) {
-      item.addons.split(',').forEach((name) => {
-        const row =
-          getParams('SELECT id FROM addons WHERE lower(name) = lower(?)', [name.trim()]) ||
-          getParams('SELECT id FROM addons WHERE name LIKE ?', ['%' + name.trim() + '%']);
-        if (row) ids.push(row.id);
-      });
-    }
-    return ids;
+  function findAddonId(data, name) {
+    const wanted = String(name || '').trim().toLowerCase();
+    if (!wanted) return null;
+    const match =
+      data.addons.find((a) => a.name.toLowerCase() === wanted) ||
+      data.addons.find((a) => a.name.toLowerCase().includes(wanted));
+    return match ? match.id : null;
   }
 
-  function validateOrderItems(items) {
+  function resolveAddonIds(data, item) {
+    if (Array.isArray(item.addonIds) && item.addonIds.length) return item.addonIds.filter(Boolean).map(String);
+    const addons = Array.isArray(item.addons) ? item.addons : String(item.addons || '').split(',');
+    return addons
+      .map((a) => (a && typeof a === 'object' ? a.id && String(a.id) : findAddonId(data, a)))
+      .filter(Boolean);
+  }
+
+  async function validateOrderItems(items) {
+    const data = await loadStockData();
     const errors = [];
     for (const item of items || []) {
       const foodId = item.foodId || item.food_id;
       const qty = Math.max(1, Number(item.quantity) || 1);
       if (!foodId) continue;
-      const { targetType, targetId } = resolveTargetForFoodId(foodId);
-      const addonIds = resolveAddonIdsFromOrderItem(item);
-      const avail = getTargetAvailability(targetType, targetId, qty, addonIds);
+      const avail = getTargetAvailability(data, targetTypeOf(data, foodId), foodId, qty, resolveAddonIds(data, item));
       if (!avail.available) {
         errors.push({
           foodId,
@@ -214,212 +196,119 @@ function createInventoryService(db) {
     return { ok: errors.length === 0, errors };
   }
 
-  function getStockFlagsForMenuItems() {
-    const flags = {};
-    const rows = all('SELECT id FROM menu_items');
-    for (const row of rows) {
-      const avail = getTargetAvailability('menu_item', row.id, 1, []);
-      flags[row.id] = {
-        stockAvailable: avail.available,
-        stockMaxQty: avail.maxQty,
-        stockReason: avail.reason,
-      };
-    }
-    return flags;
-  }
-
-  function getStockFlagsForDeals() {
-    const flags = {};
-    const rows = all('SELECT id FROM deals');
-    for (const row of rows) {
-      const avail = getTargetAvailability('deal', row.id, 1, []);
-      flags[row.id] = {
-        stockAvailable: avail.available,
-        stockMaxQty: avail.maxQty,
-        stockReason: avail.reason,
-      };
-    }
-    return flags;
-  }
-
-  function getLowStockItems() {
-    return all(
+  async function getLowStockItems() {
+    const rows = await all(
       'SELECT * FROM inventory_items WHERE low_stock > 0 AND quantity <= low_stock ORDER BY quantity ASC, name'
-    ).map(mapItemRow);
+    );
+    return rows.map(mapItemRow);
   }
 
-  function updateLowStockAlertCache() {
-    try {
-      const low = getLowStockItems();
-      const payload = JSON.stringify(
-        low.map((i) => ({ id: i.id, name: i.name, quantity: i.quantity, unit: i.unit, lowStock: i.lowStock }))
-      );
-      const existing = getParams("SELECT value FROM app_settings WHERE key = 'inventory_low_stock'", []);
-      run("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('inventory_low_stock', ?)", [payload]);
-      return { changed: existing?.value !== payload, count: low.length, items: low };
-    } catch (_) {
-      return { changed: false, count: 0, items: [] };
-    }
-  }
-
-  function afterStockChange() {
-    updateLowStockAlertCache();
-  }
-
-  function buildDealRecipeFromMenuItems(dealId) {
-    const deal = getParams('SELECT id, title, menu_item_ids FROM deals WHERE id = ?', [dealId]);
+  async function buildDealRecipeFromMenuItems(dealId) {
+    const data = await loadStockData();
+    const deal = data.deals.get(dealId);
     if (!deal) throw new Error('Deal not found');
-    const menuIds = parseJson(deal.menu_item_ids) || [];
-    if (!menuIds.length) throw new Error('Deal has no menu items linked');
+    if (!deal.menuIds.length) throw new Error('Deal has no menu items linked');
 
+    const names = new Map(
+      (await all('SELECT id, name FROM menu_items WHERE id = ANY(?)', [deal.menuIds])).map((m) => [m.id, m.name])
+    );
     const merged = {};
     const sources = [];
-
-    for (const mid of menuIds) {
-      const menuRow = getParams('SELECT name FROM menu_items WHERE id = ?', [mid]);
-      const ings = getRawRecipeRows('menu_item', mid);
-      sources.push({ menuItemId: mid, name: menuRow?.name || mid, ingredientCount: ings.length });
+    for (const mid of deal.menuIds) {
+      const ings = recipeOf(data, 'menu_item', mid);
+      sources.push({ menuItemId: mid, name: names.get(mid) || mid, ingredientCount: ings.length });
       for (const ing of ings) {
-        const inv = getParams('SELECT id, unit, name FROM inventory_items WHERE id = ?', [ing.inventory_item_id]);
+        const inv = data.items.get(ing.inventory_item_id);
         if (!inv) continue;
-        const inInvUnit = convertAmount(Number(ing.amount), ing.unit, inv.unit);
-        if (!merged[inv.id]) {
-          merged[inv.id] = { inventoryItemId: inv.id, amount: 0, unit: inv.unit, name: inv.name };
-        }
-        merged[inv.id].amount += inInvUnit;
+        if (!merged[inv.id]) merged[inv.id] = { inventoryItemId: inv.id, amount: 0, unit: inv.unit };
+        merged[inv.id].amount += convertAmount(Number(ing.amount), ing.unit, inv.unit);
       }
     }
-
     const ingredients = Object.values(merged)
       .filter((m) => m.amount > 0)
-      .map((m) => ({
-        inventoryItemId: m.inventoryItemId,
-        amount: Math.round(m.amount * 1000) / 1000,
-        unit: m.unit,
-      }));
+      .map((m) => ({ ...m, amount: Math.round(m.amount * 1000) / 1000 }));
 
-    saveRecipe('deal', dealId, ingredients);
     return {
       dealId,
       title: deal.title,
       sourceMenuItems: sources,
-      ingredients: loadRecipe('deal', dealId),
+      ingredients: await saveRecipe('deal', dealId, ingredients),
     };
   }
 
-  function applyDelta(invId, delta, orderId, reason, notes) {
-    const inv = getParams('SELECT id, name, quantity, unit FROM inventory_items WHERE id = ?', [invId]);
+  /** Change stock in one statement, so simultaneous orders cannot overwrite each other. */
+  async function applyDelta(q, invId, delta, orderId, reason, notes) {
+    const inv = await q.get(
+      `UPDATE inventory_items SET quantity = GREATEST(0, quantity + ?), updated_at = now()
+       WHERE id = ? RETURNING name, unit, quantity`,
+      [Number(delta), invId]
+    );
     if (!inv) return null;
-    const after = Math.max(0, Number(inv.quantity) + Number(delta));
-    run("UPDATE inventory_items SET quantity = ?, updated_at = datetime('now') WHERE id = ?", [after, invId]);
-    run(
+    await q.run(
       `INSERT INTO inventory_movements (inventory_item_id, delta, quantity_after, order_id, reason, notes)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      [invId, Number(delta), after, orderId || null, reason, notes || null]
+      [invId, Number(delta), inv.quantity, orderId || null, reason, notes || null]
     );
-    afterStockChange();
-    return { id: invId, name: inv.name, unit: inv.unit, quantityAfter: after, delta: Number(delta) };
-  }
-
-  function addToDeductions(deductions, ing, orderQty) {
-    const inv = getParams('SELECT id, unit FROM inventory_items WHERE id = ?', [ing.inventory_item_id]);
-    if (!inv) return;
-    const perItem = convertAmount(Number(ing.amount), ing.unit, inv.unit);
-    const total = perItem * orderQty;
-    deductions[inv.id] = (deductions[inv.id] || 0) + total;
-  }
-
-  function accumulateRecipeDeductions(deductions, targetType, targetId, orderQty) {
-    const ingredients = allParams(
-      'SELECT inventory_item_id, amount, unit FROM recipe_ingredients WHERE target_type = ? AND target_id = ?',
-      [targetType, targetId]
-    );
-    for (const ing of ingredients) {
-      addToDeductions(deductions, ing, orderQty);
-    }
-    return ingredients.length;
-  }
-
-  function processOrderLine(deductions, line) {
-    const qty = Math.max(1, Number(line.quantity) || 1);
-    const foodId = line.food_id;
-
-    const deal = getParams('SELECT id, menu_item_ids FROM deals WHERE id = ?', [foodId]);
-    if (deal) {
-      const dealRecipeCount = accumulateRecipeDeductions(deductions, 'deal', foodId, qty);
-      if (!dealRecipeCount) {
-        const menuIds = parseJson(deal.menu_item_ids) || [];
-        for (const mid of menuIds) {
-          accumulateRecipeDeductions(deductions, 'menu_item', mid, qty);
-        }
-      }
-    } else {
-      accumulateRecipeDeductions(deductions, 'menu_item', foodId, qty);
-    }
-
-    if (line.addons) {
-      const names = String(line.addons)
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      for (const aname of names) {
-        const addon =
-          getParams('SELECT id FROM addons WHERE lower(name) = lower(?)', [aname]) ||
-          getParams('SELECT id FROM addons WHERE name LIKE ?', ['%' + aname + '%']);
-        if (addon) accumulateRecipeDeductions(deductions, 'addon', addon.id, qty);
-      }
-    }
+    return { id: invId, name: inv.name, unit: inv.unit, quantityAfter: inv.quantity, delta: Number(delta) };
   }
 
   function deductForOrder(orderId) {
-    const order = getParams('SELECT id, inventory_deducted FROM orders WHERE id = ?', [orderId]);
-    if (!order) return { ok: false, error: 'Order not found' };
-    if (order.inventory_deducted === 1) return { ok: true, skipped: true };
+    return transaction(async (tx) => {
+      const order = await tx.get('SELECT inventory_deducted FROM orders WHERE id = ? FOR UPDATE', [orderId]);
+      if (!order) return { ok: false, error: 'Order not found' };
+      if (order.inventory_deducted === 1) return { ok: true, skipped: true };
 
-    const lines = allParams('SELECT food_id, name, quantity, addons FROM order_items WHERE order_id = ?', [orderId]);
-    const deductions = {};
+      const lines = await tx.all('SELECT food_id, quantity, addons FROM order_items WHERE order_id = ?', [orderId]);
+      const data = await loadStockData(tx);
+      const totals = {};
+      for (const line of lines) {
+        const qty = Math.max(1, Number(line.quantity) || 1);
+        const needs = computePerUnitNeeds(data, targetTypeOf(data, line.food_id), line.food_id, resolveAddonIds(data, line));
+        for (const n of Object.values(needs)) totals[n.inventoryItemId] = (totals[n.inventoryItemId] || 0) + n.perUnit * qty;
+      }
 
-    for (const line of lines) {
-      processOrderLine(deductions, line);
-    }
-
-    const changes = [];
-    for (const [invId, amount] of Object.entries(deductions)) {
-      if (!amount) continue;
-      const result = applyDelta(invId, -amount, orderId, 'order_delivered', null);
-      if (result) changes.push(result);
-    }
-
-    run('UPDATE orders SET inventory_deducted = 1 WHERE id = ?', [orderId]);
-    return { ok: true, changes };
+      const changes = [];
+      // Fixed order, so two orders sharing ingredients cannot deadlock.
+      for (const invId of Object.keys(totals).sort()) {
+        const change = await applyDelta(tx, invId, -totals[invId], orderId, 'order_delivered', null);
+        if (change) changes.push(change);
+      }
+      await tx.run('UPDATE orders SET inventory_deducted = 1 WHERE id = ?', [orderId]);
+      return { ok: true, changes };
+    });
   }
 
   function restoreForOrder(orderId) {
-    const order = getParams('SELECT inventory_deducted FROM orders WHERE id = ?', [orderId]);
-    if (!order || order.inventory_deducted !== 1) return { ok: true, skipped: true };
+    return transaction(async (tx) => {
+      const order = await tx.get('SELECT inventory_deducted FROM orders WHERE id = ? FOR UPDATE', [orderId]);
+      if (!order || order.inventory_deducted !== 1) return { ok: true, skipped: true };
 
-    const movements = allParams(
-      "SELECT inventory_item_id, delta FROM inventory_movements WHERE order_id = ? AND reason = 'order_delivered'",
-      [orderId]
-    );
-
-    const changes = [];
-    for (const m of movements) {
-      const result = applyDelta(
-        m.inventory_item_id,
-        -Number(m.delta),
-        orderId,
-        'order_restored',
-        'Stock restored after status change'
+      // Net of earlier deliveries and restores of the same order.
+      const movements = await tx.all(
+        `SELECT inventory_item_id, SUM(delta) AS delta FROM inventory_movements
+         WHERE order_id = ? AND reason IN ('order_delivered', 'order_restored')
+         GROUP BY inventory_item_id ORDER BY inventory_item_id`,
+        [orderId]
       );
-      if (result) changes.push(result);
-    }
-
-    run('UPDATE orders SET inventory_deducted = 0 WHERE id = ?', [orderId]);
-    return { ok: true, changes };
+      const changes = [];
+      for (const m of movements) {
+        if (!m.delta) continue;
+        const change = await applyDelta(
+          tx,
+          m.inventory_item_id,
+          -m.delta,
+          orderId,
+          'order_restored',
+          'Stock restored after status change'
+        );
+        if (change) changes.push(change);
+      }
+      await tx.run('UPDATE orders SET inventory_deducted = 0 WHERE id = ?', [orderId]);
+      return { ok: true, changes };
+    });
   }
 
-  function onOrderStatusChange(orderId, oldStatus, newStatus) {
+  async function onOrderStatusChange(orderId, oldStatus, newStatus) {
     if (newStatus === 'delivered' && oldStatus !== 'delivered') {
       return deductForOrder(orderId);
     }
@@ -429,8 +318,8 @@ function createInventoryService(db) {
     return { ok: true, skipped: true };
   }
 
-  function loadRecipe(targetType, targetId) {
-    const rows = allParams(
+  async function loadRecipe(targetType, targetId) {
+    const rows = await all(
       `SELECT ri.id, ri.inventory_item_id, ri.amount, ri.unit, ii.name AS inventory_name, ii.unit AS inventory_unit, ii.quantity AS stock_qty
        FROM recipe_ingredients ri
        JOIN inventory_items ii ON ii.id = ri.inventory_item_id
@@ -449,58 +338,57 @@ function createInventoryService(db) {
     }));
   }
 
-  function saveRecipe(targetType, targetId, ingredients) {
+  async function saveRecipe(targetType, targetId, ingredients) {
     if (!targetType || !targetId) throw new Error('targetType and targetId required');
-    run('DELETE FROM recipe_ingredients WHERE target_type = ? AND target_id = ?', [targetType, targetId]);
-    for (const ing of ingredients || []) {
-      const invId = ing.inventoryItemId || ing.inventory_item_id;
-      const amount = Number(ing.amount);
-      const unit = ing.unit;
-      if (!invId || !amount || amount <= 0 || !unit) continue;
-      if (!UNITS.includes(unit)) continue;
-      const exists = getParams('SELECT id FROM inventory_items WHERE id = ?', [invId]);
-      if (!exists) continue;
-      run(
-        'INSERT INTO recipe_ingredients (target_type, target_id, inventory_item_id, amount, unit) VALUES (?, ?, ?, ?, ?)',
-        [targetType, targetId, invId, amount, unit]
-      );
-    }
+    await transaction(async (tx) => {
+      await tx.run('DELETE FROM recipe_ingredients WHERE target_type = ? AND target_id = ?', [targetType, targetId]);
+      for (const ing of ingredients || []) {
+        const invId = ing.inventoryItemId || ing.inventory_item_id;
+        const amount = Number(ing.amount);
+        if (!invId || !amount || amount <= 0 || !UNITS.includes(ing.unit)) continue;
+        await tx.run(
+          `INSERT INTO recipe_ingredients (target_type, target_id, inventory_item_id, amount, unit)
+           SELECT ?, ?, id, ?, ? FROM inventory_items WHERE id = ?`,
+          [targetType, targetId, amount, ing.unit, invId]
+        );
+      }
+    });
     return loadRecipe(targetType, targetId);
   }
 
   function registerRoutes(app) {
-    app.get('/api/admin/inventory/low-stock', (req, res) => {
+    app.get('/api/admin/inventory/low-stock', async (req, res) => {
       try {
-        const items = getLowStockItems();
+        const items = await getLowStockItems();
         res.json({ count: items.length, items });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.post('/api/inventory/check', (req, res) => {
+    app.post('/api/inventory/check', async (req, res) => {
       try {
-        const result = validateOrderItems(req.body?.items || []);
+        const result = await validateOrderItems(req.body?.items || []);
         res.json(result);
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.post('/api/admin/recipes/build-deal', (req, res) => {
+    app.post('/api/admin/recipes/build-deal', async (req, res) => {
       try {
         const dealId = req.body?.dealId || req.body?.deal_id;
         if (!dealId) return res.status(400).json({ error: 'dealId required' });
-        const result = buildDealRecipeFromMenuItems(String(dealId));
+        const result = await buildDealRecipeFromMenuItems(String(dealId));
         res.json(result);
       } catch (e) {
         res.status(400).json({ error: String(e.message) });
       }
     });
 
-    app.get('/api/admin/inventory', (req, res) => {
+    app.get('/api/admin/inventory', async (req, res) => {
       try {
-        const rows = all('SELECT * FROM inventory_items ORDER BY name');
+        const rows = await all('SELECT * FROM inventory_items ORDER BY name');
         const items = rows.map(mapItemRow);
         const lowCount = items.filter((i) => i.isLow).length;
         res.json({ items, lowCount, units: UNITS });
@@ -509,24 +397,21 @@ function createInventoryService(db) {
       }
     });
 
-    app.get('/api/admin/inventory/summary', (req, res) => {
+    app.get('/api/admin/inventory/summary', async (req, res) => {
       try {
-        const totalItems = get('SELECT COUNT(*) AS c FROM inventory_items');
-        const lowRow = all(
-          'SELECT id FROM inventory_items WHERE low_stock > 0 AND quantity <= low_stock'
-        );
-        const recipeCount = get('SELECT COUNT(DISTINCT target_type || target_id) AS c FROM recipe_ingredients');
-        const recent = allParams(
+        const totalItems = await get('SELECT COUNT(*) AS c FROM inventory_items');
+        const lowItems = await getLowStockItems();
+        const recipeCount = await get('SELECT COUNT(DISTINCT (target_type, target_id)) AS c FROM recipe_ingredients');
+        const recent = await all(
           `SELECT m.id, m.delta, m.quantity_after, m.reason, m.created_at, m.order_id, ii.name, ii.unit
            FROM inventory_movements m
            JOIN inventory_items ii ON ii.id = m.inventory_item_id
-           ORDER BY m.id DESC LIMIT 8`,
-          []
+           ORDER BY m.id DESC LIMIT 8`
         );
         res.json({
           totalItems: totalItems?.c || 0,
-          lowCount: lowRow.length,
-          lowItems: getLowStockItems(),
+          lowCount: lowItems.length,
+          lowItems,
           recipeCount: recipeCount?.c || 0,
           recent,
         });
@@ -535,7 +420,7 @@ function createInventoryService(db) {
       }
     });
 
-    app.post('/api/admin/inventory', (req, res) => {
+    app.post('/api/admin/inventory', async (req, res) => {
       try {
         const body = req.body || {};
         const name = String(body.name || '').trim();
@@ -550,69 +435,65 @@ function createInventoryService(db) {
           id = 'inv_' + name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
           let n = 2;
           const base = id;
-          while (getParams('SELECT id FROM inventory_items WHERE id = ?', [id])) {
+          while (await get('SELECT id FROM inventory_items WHERE id = ?', [id])) {
             id = base + '_' + n++;
           }
-        } else if (getParams('SELECT id FROM inventory_items WHERE id = ?', [id])) {
+        } else if (await get('SELECT id FROM inventory_items WHERE id = ?', [id])) {
           return res.status(400).json({ error: 'ID already exists' });
         }
 
-        run(
-          `INSERT INTO inventory_items (id, name, unit, quantity, low_stock, notes)
-           VALUES (?, ?, ?, 0, ?, ?)`,
-          [id, name, unit, lowStock, notes || null]
-        );
-
         const qty = Number.isFinite(quantity) ? Math.max(0, quantity) : 0;
-        if (qty > 0) {
-          applyDelta(id, qty, null, 'initial_stock', 'Opening stock');
-        }
-
-        const row = getParams('SELECT * FROM inventory_items WHERE id = ?', [id]);
+        const row = await transaction(async (tx) => {
+          await tx.run('INSERT INTO inventory_items (id, name, unit, quantity, low_stock, notes) VALUES (?, ?, ?, 0, ?, ?)', [
+            id,
+            name,
+            unit,
+            lowStock,
+            notes || null,
+          ]);
+          if (qty > 0) await applyDelta(tx, id, qty, null, 'initial_stock', 'Opening stock');
+          return tx.get('SELECT * FROM inventory_items WHERE id = ?', [id]);
+        });
         res.json(mapItemRow(row));
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.patch('/api/admin/inventory/:id', (req, res) => {
+    app.patch('/api/admin/inventory/:id', async (req, res) => {
       try {
         const { id } = req.params;
         const body = req.body || {};
-        const existing = getParams('SELECT * FROM inventory_items WHERE id = ?', [id]);
-        if (!existing) return res.status(404).json({ error: 'Not found' });
-
-        if (body.name !== undefined) run('UPDATE inventory_items SET name = ? WHERE id = ?', [String(body.name).trim(), id]);
-        if (body.unit !== undefined && UNITS.includes(body.unit)) {
-          run('UPDATE inventory_items SET unit = ? WHERE id = ?', [body.unit, id]);
-        }
-        if (body.lowStock !== undefined || body.low_stock !== undefined) {
-          run('UPDATE inventory_items SET low_stock = ? WHERE id = ?', [
-            Number(body.lowStock ?? body.low_stock) || 0,
-            id,
-          ]);
-        }
-        if (body.notes !== undefined) run('UPDATE inventory_items SET notes = ? WHERE id = ?', [body.notes || null, id]);
-        if (body.quantity !== undefined) {
-          const newQty = Math.max(0, Number(body.quantity) || 0);
-          const oldQty = Number(existing.quantity) || 0;
-          const delta = newQty - oldQty;
-          if (delta !== 0) {
-            applyDelta(id, delta, null, 'manual_set', body.adjustNote || 'Manual quantity update');
-          } else {
-            run("UPDATE inventory_items SET updated_at = datetime('now') WHERE id = ?", [id]);
+        const row = await transaction(async (tx) => {
+          const existing = await tx.get('SELECT * FROM inventory_items WHERE id = ? FOR UPDATE', [id]);
+          if (!existing) return null;
+          const lowStock = body.lowStock ?? body.low_stock;
+          await tx.run(
+            'UPDATE inventory_items SET name = ?, unit = ?, low_stock = ?, notes = ?, updated_at = now() WHERE id = ?',
+            [
+              body.name !== undefined ? String(body.name).trim() : existing.name,
+              UNITS.includes(body.unit) ? body.unit : existing.unit,
+              lowStock !== undefined ? Number(lowStock) || 0 : existing.low_stock,
+              body.notes !== undefined ? body.notes || null : existing.notes,
+              id,
+            ]
+          );
+          if (body.quantity !== undefined) {
+            const delta = Math.max(0, Number(body.quantity) || 0) - existing.quantity;
+            if (delta !== 0) {
+              await applyDelta(tx, id, delta, null, 'manual_set', body.adjustNote || 'Manual quantity update');
+            }
           }
-        }
-
-        run("UPDATE inventory_items SET updated_at = datetime('now') WHERE id = ?", [id]);
-        const row = getParams('SELECT * FROM inventory_items WHERE id = ?', [id]);
+          return tx.get('SELECT * FROM inventory_items WHERE id = ?', [id]);
+        });
+        if (!row) return res.status(404).json({ error: 'Not found' });
         res.json(mapItemRow(row));
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.post('/api/admin/inventory/:id/adjust', (req, res) => {
+    app.post('/api/admin/inventory/:id/adjust', async (req, res) => {
       try {
         const { id } = req.params;
         const body = req.body || {};
@@ -620,39 +501,34 @@ function createInventoryService(db) {
         if (!Number.isFinite(delta) || delta === 0) {
           return res.status(400).json({ error: 'Non-zero delta required' });
         }
-        const existing = getParams('SELECT id FROM inventory_items WHERE id = ?', [id]);
-        if (!existing) return res.status(404).json({ error: 'Not found' });
-
         const reason = body.reason === 'purchase' ? 'purchase' : 'manual_adjust';
-        const result = applyDelta(id, delta, null, reason, body.notes || null);
-        const row = getParams('SELECT * FROM inventory_items WHERE id = ?', [id]);
+        const result = await transaction((tx) => applyDelta(tx, id, delta, null, reason, body.notes || null));
+        if (!result) return res.status(404).json({ error: 'Not found' });
+        const row = await get('SELECT * FROM inventory_items WHERE id = ?', [id]);
         res.json({ item: mapItemRow(row), change: result });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.delete('/api/admin/inventory/:id', (req, res) => {
+    app.delete('/api/admin/inventory/:id', async (req, res) => {
       try {
-        const { id } = req.params;
-        const existing = getParams('SELECT id FROM inventory_items WHERE id = ?', [id]);
-        if (!existing) return res.status(404).json({ error: 'Not found' });
-        run('DELETE FROM recipe_ingredients WHERE inventory_item_id = ?', [id]);
-        run('DELETE FROM inventory_movements WHERE inventory_item_id = ?', [id]);
-        run('DELETE FROM inventory_items WHERE id = ?', [id]);
+        // Recipes and movements of the item are removed with it (ON DELETE CASCADE).
+        const deleted = await run('DELETE FROM inventory_items WHERE id = ?', [req.params.id]);
+        if (!deleted) return res.status(404).json({ error: 'Not found' });
         res.json({ ok: true });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.get('/api/admin/inventory/movements', (req, res) => {
+    app.get('/api/admin/inventory/movements', async (req, res) => {
       try {
         const itemId = req.query.itemId || req.query.item_id;
         const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
         let rows;
         if (itemId) {
-          rows = allParams(
+          rows = await all(
             `SELECT m.*, ii.name AS item_name, ii.unit AS item_unit
              FROM inventory_movements m
              JOIN inventory_items ii ON ii.id = m.inventory_item_id
@@ -661,12 +537,11 @@ function createInventoryService(db) {
             [itemId]
           );
         } else {
-          rows = allParams(
+          rows = await all(
             `SELECT m.*, ii.name AS item_name, ii.unit AS item_unit
              FROM inventory_movements m
              JOIN inventory_items ii ON ii.id = m.inventory_item_id
-             ORDER BY m.id DESC LIMIT ${limit}`,
-            []
+             ORDER BY m.id DESC LIMIT ${limit}`
           );
         }
         res.json(rows);
@@ -675,32 +550,33 @@ function createInventoryService(db) {
       }
     });
 
-    app.get('/api/admin/recipes/targets', (req, res) => {
+    app.get('/api/admin/recipes/targets', async (req, res) => {
       try {
-        const menu = all('SELECT id, name, category FROM menu_items ORDER BY category, name').map((m) => ({
+        const menu = (await all('SELECT id, name, category FROM menu_items ORDER BY category, name')).map((m) => ({
           type: 'menu_item',
           id: m.id,
           name: m.name,
           category: m.category,
         }));
-        const addons = all('SELECT id, name FROM addons ORDER BY name').map((a) => ({
+        const addons = (await all('SELECT id, name FROM addons ORDER BY name')).map((a) => ({
           type: 'addon',
           id: a.id,
           name: a.name,
           category: 'Add-on',
         }));
-        const deals = all('SELECT id, title FROM deals ORDER BY title').map((d) => ({
+        const deals = (await all('SELECT id, title FROM deals ORDER BY title')).map((d) => ({
           type: 'deal',
           id: d.id,
           name: d.title || d.id,
           category: 'Deal',
         }));
         const counts = {};
-        all('SELECT target_type, target_id, COUNT(*) AS c FROM recipe_ingredients GROUP BY target_type, target_id').forEach(
-          (r) => {
-            counts[r.target_type + ':' + r.target_id] = r.c;
-          }
+        const countRows = await all(
+          'SELECT target_type, target_id, COUNT(*) AS c FROM recipe_ingredients GROUP BY target_type, target_id'
         );
+        countRows.forEach((r) => {
+          counts[r.target_type + ':' + r.target_id] = r.c;
+        });
         const allTargets = menu.concat(addons, deals).map((t) => ({
           ...t,
           ingredientCount: counts[t.type + ':' + t.id] || 0,
@@ -711,20 +587,20 @@ function createInventoryService(db) {
       }
     });
 
-    app.get('/api/admin/recipes', (req, res) => {
+    app.get('/api/admin/recipes', async (req, res) => {
       try {
         const targetType = req.query.targetType || req.query.target_type;
         const targetId = req.query.targetId || req.query.target_id;
         if (!targetType || !targetId) {
           return res.status(400).json({ error: 'targetType and targetId required' });
         }
-        res.json({ targetType, targetId, ingredients: loadRecipe(targetType, targetId) });
+        res.json({ targetType, targetId, ingredients: await loadRecipe(targetType, targetId) });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.put('/api/admin/recipes', (req, res) => {
+    app.put('/api/admin/recipes', async (req, res) => {
       try {
         const body = req.body || {};
         const targetType = body.targetType || body.target_type;
@@ -732,7 +608,7 @@ function createInventoryService(db) {
         if (!targetType || !targetId) {
           return res.status(400).json({ error: 'targetType and targetId required' });
         }
-        const ingredients = saveRecipe(targetType, targetId, body.ingredients);
+        const ingredients = await saveRecipe(targetType, targetId, body.ingredients);
         res.json({ targetType, targetId, ingredients });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
@@ -746,12 +622,10 @@ function createInventoryService(db) {
     deductForOrder,
     restoreForOrder,
     validateOrderItems,
-    getStockFlagsForMenuItems,
-    getStockFlagsForDeals,
+    loadStockData,
     getTargetAvailability,
     getLowStockItems,
     buildDealRecipeFromMenuItems,
-    updateLowStockAlertCache,
     convertAmount,
     formatQty,
     UNITS,

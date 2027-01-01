@@ -1,90 +1,46 @@
-# Al-Quds Backend (localhost)
+# Al-Quds Backend
 
-Node + Express + SQLite backend for the Al-Quds food app. Uses **sql.js** (no native compilation), so it runs on any Node version. Use it to view orders in the admin, inspect the database, and (optionally) connect the mobile app to a real API.
+Node + Express API and admin portal. The database is Supabase Postgres, and uploaded images are kept in Supabase Storage.
 
-## Quick start
+## Environment variables
+
+`.env.example` lists them all. In production, set them in Railway > Variables. Never commit real values.
+
+| Name | Needed | Purpose |
+|------|--------|---------|
+| `DATABASE_URL` | yes | Supabase **Session pooler** connection string |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | yes | Admin portal login (password of 10+ characters) |
+| `SESSION_SECRET` | yes | Signs logins; 32+ random characters. Changing it logs everyone out |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | yes | Image uploads |
+| `SEED_DEMO_USERS=1`, `OTP_DEMO_MODE=1` | testing only | Demo accounts; rider login codes shown in the app |
+| `RESEED_MENU_ON_START=1` | no | Resets the menu to `db/seed-menu.js` on every start, replacing menu edits made in the portal |
+
+## Running
+
+The variables must be set in the terminal; the server does not read `.env` by itself.
 
 ```bash
-cd backend
 npm install
-npm start
+node --env-file=.env server.js
 ```
 
-- **API base:** http://localhost:4000  
-- **Admin panel:** http://localhost:4000/admin  
-- **Database file:** `backend/data/alquds.db`
+- Admin portal: http://localhost:4000/admin
+- Health check: http://localhost:4000/health (`/api` answers 503 until the database is ready)
 
-## Admin page
+On the first start the server creates the tables (`db/schema.sql`) and adds the menu, deals, coupons and settings (`db/seed.js`). Later starts keep the existing data.
 
-1. Open **http://localhost:4000/admin**
-2. Login:
-   - **Email:** `admin@alquds.local`
-   - **Password:** `admin123`
-3. You can:
-   - See stats (orders, users, menu items)
-   - List all orders and change status (placed → confirmed → preparing → out_for_delivery → delivered)
-   - List registered users
+## Logins
 
-## Accessing the database
+- **Customers** register with email and password. Guests can order without an account.
+- **Riders** are added in the admin portal and log in with their phone number. No SMS provider is connected, so the login code appears beside the rider in the portal's Riders page.
+- **Admin** uses `ADMIN_EMAIL` and `ADMIN_PASSWORD`. Every `/api/admin` route needs this login.
 
-The SQLite file is at:
+Apps send the login token as `Authorization: Bearer <token>`.
 
-```
-FoodOrderApp/backend/data/alquds.db
-```
+## Tests
 
-### Option 1: Command line (sqlite3)
-
-If you have `sqlite3` installed:
+The test covers the customer, rider, admin and inventory flows. It changes data, so it refuses any database that is not on localhost.
 
 ```bash
-cd backend
-sqlite3 data/alquds.db
+DATABASE_URL=postgresql://postgres:password@localhost:5432/alquds_test npm test
 ```
-
-Then run SQL, e.g.:
-
-```sql
-.tables
-SELECT * FROM orders;
-SELECT * FROM menu_items LIMIT 5;
-.quit
-```
-
-### Option 2: DB Browser for SQLite (GUI)
-
-1. Download [DB Browser for SQLite](https://sqlitebrowser.org/)
-2. Open the file: `FoodOrderApp/backend/data/alquds.db`
-3. Browse tables: `users`, `admin_users`, `addresses`, `menu_items`, `orders`, `order_items`
-
-## API endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | /api/menu | List all menu items |
-| POST | /api/orders | Create order (body: userId, items, total, addressLabel, addressLine) |
-| GET | /api/orders | List orders (optional ?userId=) |
-| POST | /api/admin/login | Admin login (body: email, password) |
-| GET | /api/admin/orders | List all orders (admin) |
-| PATCH | /api/admin/orders/:id | Update order status (body: status) |
-| GET | /api/admin/users | List users (admin) |
-| GET | /api/admin/stats | Counts for orders, users, menu (admin) |
-
-## Re-initialize the database
-
-To reset tables and re-seed menu + default admin:
-
-```bash
-cd backend
-npm run init-db
-```
-
-Then start the server again with `npm start`.
-
-## Running the full app on localhost
-
-1. **Backend:** In a terminal, run `cd backend && npm install && npm start`. Leave it running.
-2. **Mobile app:** In another terminal, run `cd FoodOrderApp && npm start`. Use Expo Go or web.
-3. **Admin:** In the browser, open http://localhost:4000/admin and log in.
-
-Orders placed in the app are currently stored only on the device (AsyncStorage). To save them to this backend as well, the app would need to call `POST /api/orders` when the user places an order (and the backend would need to be reachable from the device, e.g. using your machine’s LAN IP instead of `localhost`).
