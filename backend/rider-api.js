@@ -1,90 +1,88 @@
 /**
  * Rider accounts, auth login, and delivery assignment APIs.
  */
+const crypto = require('crypto');
 const { createOtpService } = require('./otp');
+const { hashPassword, verifyPassword, isAdmin, requireRider, requireUser, userSession, rateLimit } = require('./auth');
+
+const MIN_PASSWORD = 6;
+
+/**
+ * Admin, the customer, and the assigned rider. Guests have no login, so whoever
+ * holds a guest order's id may see it.
+ */
+function canViewOrder(req, order) {
+  if (order.user_id === 'guest' || isAdmin(req)) return true;
+  return !!req.user && (order.user_id === req.user.id || order.rider_id === req.user.id);
+}
 
 function createRiderApi(db, pushService, inventoryService) {
-  const { run, all, get, allParams, getParams } = db;
+  const { run, all, get } = db;
   const otp = createOtpService(db);
 
-  function insertNotification(userId, title, body) {
-    if (pushService) pushService.insertNotification(userId, title, body);
-    else {
-      try {
-        run('INSERT INTO notifications (user_id, title, body) VALUES (?, ?, ?)', [userId, title, body]);
-      } catch (_) {}
-    }
-  }
-
-  async function notifyRidersNewOrder(orderId, customerName, addressLine, total) {
-    if (pushService) {
-      await pushService.notifyRidersNewOrder(orderId, customerName, addressLine, total);
-      return;
-    }
-    const riders = allParams("SELECT id FROM users WHERE role = 'rider'", []);
-    const title = 'New delivery request!';
-    const shortId = orderId.replace('order_', '#');
-    const body = `${customerName || 'Customer'} · ${addressLine || 'Address'} · Rs. ${total}`;
-    for (const rider of riders) {
-      insertNotification(rider.id, title, `${body} (${shortId})`);
-    }
-  }
-
-  async function pushNotifyUser(userId, title, body, data = {}) {
-    if (!userId || userId === 'guest') return;
-    if (pushService) {
-      await pushService.notifyUser(userId, title, body, data);
-      return;
-    }
-    insertNotification(userId, title, body);
-  }
-
-  function loadOrderItems(orderId) {
-    return allParams(
-      'SELECT food_id, name, price, quantity, variety, addons FROM order_items WHERE order_id = ? ORDER BY id',
-      [orderId]
+  async function attachItems(orders) {
+    if (!orders.length) return orders;
+    const items = await all(
+      'SELECT order_id, food_id, name, price, quantity, variety, addons FROM order_items WHERE order_id = ANY(?) ORDER BY id',
+      [orders.map((o) => o.id)]
     );
-  }
-
-  function attachItems(orders) {
     for (const o of orders) {
-      o.items = loadOrderItems(o.id);
+      o.items = items.filter((i) => i.order_id === o.id).map(({ order_id, ...item }) => item);
     }
     return orders;
   }
 
   function registerRoutes(app) {
-    app.post('/api/auth/login', (req, res) => {
+    const loginLimit = rateLimit({
+      max: 10,
+      maxPerIp: 100,
+      windowMs: 10 * 60 * 1000,
+      keyOf: (req) => String(req.body?.email || otp.normalizePhone(req.body?.phone) || '').trim().toLowerCase(),
+    });
+
+    app.post('/api/auth/register', loginLimit, async (req, res) => {
       try {
-        const { email, password } = req.body || {};
-        if (!email || !password) {
-          return res.status(400).json({ error: 'Email and password required' });
+        const { name, email, phone, password } = req.body || {};
+        const cleanEmail = String(email || '').trim().toLowerCase();
+        const cleanName = String(name || '').trim();
+        if (!cleanName) return res.status(400).json({ error: 'Enter name' });
+        if (!/^[^\s@]+@[^\s@]+$/.test(cleanEmail)) return res.status(400).json({ error: 'Enter a valid email' });
+        if (String(password || '').length < MIN_PASSWORD) {
+          return res.status(400).json({ error: `Password at least ${MIN_PASSWORD} characters` });
         }
-        const user = getParams('SELECT * FROM users WHERE email = ?', [String(email).trim().toLowerCase()]);
-        if (!user) return res.status(401).json({ error: 'Invalid email or password' });
-        const stored = user.password_hash || '';
-        if (password !== stored && password !== '123456') {
-          return res.status(401).json({ error: 'Invalid email or password' });
-        }
-        if (!stored && password === '123456') {
-          run('UPDATE users SET password_hash = ? WHERE id = ?', ['123456', user.id]);
-        }
-        res.json({
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          phone: user.phone || undefined,
-          role: user.role || 'customer',
-        });
+        const user = await get(
+          `INSERT INTO users (id, email, name, phone, role, password_hash) VALUES (?, ?, ?, ?, 'customer', ?)
+           ON CONFLICT (email) DO NOTHING RETURNING *`,
+          [`user_${crypto.randomUUID()}`, cleanEmail, cleanName, String(phone || '').trim() || null, await hashPassword(password)]
+        );
+        if (!user) return res.status(409).json({ error: 'An account with this email already exists. Please log in.' });
+        res.json(userSession(user));
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.post('/api/auth/otp/send', (req, res) => {
+    app.post('/api/auth/login', loginLimit, async (req, res) => {
+      try {
+        const { email, password } = req.body || {};
+        if (!email || !password) {
+          return res.status(400).json({ error: 'Email and password required' });
+        }
+        const user = await get('SELECT * FROM users WHERE email = ?', [String(email).trim().toLowerCase()]);
+        if (!user || !(await verifyPassword(password, user.password_hash))) {
+          return res.status(401).json({ error: 'Invalid email or password' });
+        }
+        res.json(userSession(user));
+      } catch (e) {
+        res.status(500).json({ error: String(e.message) });
+      }
+    });
+
+    app.post('/api/auth/otp/send', loginLimit, async (req, res) => {
       try {
         const { phone, purpose } = req.body || {};
-        const otpPurpose = purpose === 'rider_create' ? 'rider_create' : 'login';
+        const creating = purpose === 'rider_create';
+        if (creating && !isAdmin(req)) return res.status(401).json({ error: 'Admin login required' });
         if (!phone) return res.status(400).json({ error: 'Phone number required' });
 
         const normalized = otp.normalizePhone(phone);
@@ -92,88 +90,90 @@ function createRiderApi(db, pushService, inventoryService) {
           return res.status(400).json({ error: 'Enter a valid Pakistani mobile number (e.g. 03001234567)' });
         }
 
-        if (otpPurpose === 'login') {
-          const user = getParams('SELECT id, role FROM users WHERE phone = ?', [normalized]);
-          if (!user) {
-            return res.status(404).json({ error: 'No account found for this number. Ask admin to create a rider account.' });
-          }
-        } else {
-          const existing = getParams("SELECT id FROM users WHERE phone = ? AND role = 'rider'", [normalized]);
-          if (existing) {
-            return res.status(409).json({ error: 'A rider with this phone number already exists' });
-          }
+        const rider = await get("SELECT id FROM users WHERE phone = ? AND role = 'rider'", [normalized]);
+        if (creating && rider) {
+          return res.status(409).json({ error: 'A rider with this phone number already exists' });
+        }
+        if (!creating && !rider) {
+          return res.status(404).json({
+            error: 'No rider account found for this number. Customers log in with email; riders are added by the admin.',
+          });
         }
 
-        const result = otp.sendOtp(normalized, otpPurpose);
+        const result = await otp.sendOtp(normalized, creating ? 'rider_create' : 'login');
+        const showCode = creating || process.env.OTP_DEMO_MODE === '1';
         res.json({
           ok: true,
           phone: result.phone,
           expiresInMinutes: result.expiresInMinutes,
-          message: `OTP sent to ${result.phone}`,
-          demoOtp: result.code,
+          message: 'Your login code is on the restaurant admin dashboard. Ask the restaurant for it.',
+          demoOtp: showCode ? result.code : undefined,
         });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.post('/api/auth/login/phone', (req, res) => {
+    app.post('/api/auth/login/phone', loginLimit, async (req, res) => {
       try {
         const { phone, otp: code } = req.body || {};
         if (!phone || !code) {
           return res.status(400).json({ error: 'Phone and OTP required' });
         }
-        const normalized = otp.verifyOtp(phone, code, 'login');
+        const normalized = await otp.verifyOtp(phone, code, 'login');
         if (!normalized) {
           return res.status(401).json({ error: 'Invalid or expired OTP' });
         }
-        const user = getParams('SELECT * FROM users WHERE phone = ?', [normalized]);
+        const user = await get("SELECT * FROM users WHERE phone = ? AND role = 'rider'", [normalized]);
         if (!user) {
           return res.status(404).json({ error: 'No account found for this number' });
         }
-        if (user.role === 'rider' && user.phone_verified !== 1) {
+        if (user.phone_verified !== 1) {
           return res.status(403).json({ error: 'Rider phone not verified. Contact admin.' });
         }
-        run('UPDATE users SET phone_verified = 1 WHERE id = ?', [user.id]);
-        res.json({
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          phone: user.phone || undefined,
-          role: user.role || 'customer',
-        });
+        res.json(userSession(user));
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.get('/api/rider/orders', (req, res) => {
+    // Update your own profile.
+    app.post('/api/users', requireUser, async (req, res) => {
       try {
-        const riderId = req.query.riderId;
-        if (!riderId) return res.status(400).json({ error: 'riderId required' });
-        const rider = getParams('SELECT id, role FROM users WHERE id = ?', [riderId]);
-        if (!rider || rider.role !== 'rider') {
-          return res.status(403).json({ error: 'Not a rider account' });
-        }
+        const { email, name, phone } = req.body || {};
+        const cleanEmail = String(email || req.user.email).trim().toLowerCase();
+        const taken = await get('SELECT id FROM users WHERE email = ? AND id != ?', [cleanEmail, req.user.id]);
+        if (taken) return res.status(409).json({ error: 'This email is already used by another account' });
+        await run('UPDATE users SET email = ?, name = ?, phone = ? WHERE id = ?', [
+          cleanEmail,
+          String(name || '').trim() || req.user.name,
+          // Riders log in with their phone number, so only the admin sets it.
+          req.user.role === 'rider' || phone === undefined ? req.user.phone : String(phone || '').trim() || null,
+          req.user.id,
+        ]);
+        res.json({ ok: true });
+      } catch (e) {
+        res.status(500).json({ error: String(e.message) });
+      }
+    });
 
-        const available = attachItems(
-          allParams(
+    app.use('/api/rider', requireRider);
+
+    app.get('/api/rider/orders', async (req, res) => {
+      try {
+        const riderId = req.user.id;
+
+        const assigned = await attachItems(
+          await all(
             `SELECT * FROM orders
-             WHERE rider_id = ?
-               AND status IN ('placed', 'confirmed', 'preparing')
+             WHERE rider_id = ? AND status IN ('placed', 'confirmed', 'preparing', 'out_for_delivery')
              ORDER BY created_at DESC`,
             [riderId]
           )
         );
-        const active = attachItems(
-          allParams(
-            `SELECT * FROM orders
-             WHERE rider_id = ? AND status = 'out_for_delivery'
-             ORDER BY created_at DESC`,
-            [riderId]
-          )
-        );
-        const completedCountRow = getParams(
+        const available = assigned.filter((o) => o.status !== 'out_for_delivery');
+        const active = assigned.filter((o) => o.status === 'out_for_delivery');
+        const completedCountRow = await get(
           `SELECT COUNT(*) as c FROM orders
            WHERE rider_id = ? AND status IN ('delivered', 'cancelled')`,
           [riderId]
@@ -189,14 +189,9 @@ function createRiderApi(db, pushService, inventoryService) {
       }
     });
 
-    app.get('/api/rider/orders/completed', (req, res) => {
+    app.get('/api/rider/orders/completed', async (req, res) => {
       try {
-        const riderId = req.query.riderId;
-        if (!riderId) return res.status(400).json({ error: 'riderId required' });
-        const rider = getParams('SELECT id, role FROM users WHERE id = ?', [riderId]);
-        if (!rider || rider.role !== 'rider') {
-          return res.status(403).json({ error: 'Not a rider account' });
-        }
+        const riderId = req.user.id;
 
         const search = String(req.query.search || '').trim().toLowerCase();
         const date = String(req.query.date || '').trim();
@@ -208,7 +203,7 @@ function createRiderApi(db, pushService, inventoryService) {
         const params = [riderId];
 
         if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
-          where += ` AND date(created_at) = date(?)`;
+          where += ` AND (created_at AT TIME ZONE 'UTC')::date = ?::date`;
           params.push(date);
         }
 
@@ -223,10 +218,10 @@ function createRiderApi(db, pushService, inventoryService) {
           params.push(q, q, q, q);
         }
 
-        const totalRow = getParams(`SELECT COUNT(*) as c FROM orders WHERE ${where}`, params);
+        const totalRow = await get(`SELECT COUNT(*) as c FROM orders WHERE ${where}`, params);
         const total = Number(totalRow?.c) || 0;
-        const items = attachItems(
-          allParams(
+        const items = await attachItems(
+          await all(
             `SELECT * FROM orders WHERE ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
             [...params, limit, offset]
           )
@@ -244,61 +239,53 @@ function createRiderApi(db, pushService, inventoryService) {
       }
     });
 
-    app.get('/api/rider/orders/:id', (req, res) => {
+    app.get('/api/rider/orders/:id', async (req, res) => {
       try {
-        const riderId = req.query.riderId;
-        if (!riderId) return res.status(400).json({ error: 'riderId required' });
-        const rider = getParams('SELECT id, role FROM users WHERE id = ?', [riderId]);
-        if (!rider || rider.role !== 'rider') {
-          return res.status(403).json({ error: 'Not a rider account' });
-        }
-        const order = getParams('SELECT * FROM orders WHERE id = ?', [req.params.id]);
+        const riderId = req.user.id;
+        const order = await get('SELECT * FROM orders WHERE id = ?', [req.params.id]);
         if (!order) return res.status(404).json({ error: 'Order not found' });
         if (order.rider_id !== riderId) {
           return res.status(403).json({ error: 'This order is not assigned to you' });
         }
-        order.items = loadOrderItems(order.id);
+        await attachItems([order]);
         res.json(order);
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.patch('/api/rider/orders/:id/accept', (req, res) => {
+    app.patch('/api/rider/orders/:id/accept', async (req, res) => {
       res.status(403).json({
         error: 'Orders are assigned by admin. Check your assigned deliveries list.',
       });
     });
 
-    app.patch('/api/rider/orders/:id/status', (req, res) => {
+    app.patch('/api/rider/orders/:id/status', async (req, res) => {
       try {
         const { id } = req.params;
-        const { riderId, status } = req.body || {};
-        if (!riderId || !status) {
-          return res.status(400).json({ error: 'riderId and status required' });
-        }
-
-        const rider = getParams('SELECT id, role FROM users WHERE id = ?', [riderId]);
-        if (!rider || rider.role !== 'rider') {
-          return res.status(403).json({ error: 'Not a rider account' });
-        }
+        const { status } = req.body || {};
+        const riderId = req.user.id;
 
         const allowed = ['preparing', 'out_for_delivery', 'delivered'];
         if (!allowed.includes(status)) {
           return res.status(400).json({ error: 'Invalid status for rider' });
         }
 
-        const order = getParams('SELECT * FROM orders WHERE id = ?', [id]);
+        const order = await get('SELECT * FROM orders WHERE id = ?', [id]);
         if (!order) return res.status(404).json({ error: 'Order not found' });
         if (order.rider_id !== riderId) {
           return res.status(403).json({ error: 'Order not assigned to you' });
         }
 
-        run('UPDATE orders SET status = ? WHERE id = ?', [status, id]);
+        if (['delivered', 'cancelled'].includes(order.status)) {
+          return res.status(409).json({ error: 'This order is already ' + order.status });
+        }
+
+        await run('UPDATE orders SET status = ? WHERE id = ?', [status, id]);
 
         if (inventoryService) {
           try {
-            inventoryService.onOrderStatusChange(id, order.status, status);
+            await inventoryService.onOrderStatusChange(id, order.status, status);
           } catch (invErr) {
             console.error('Inventory update failed:', invErr.message || invErr);
           }
@@ -312,7 +299,7 @@ function createRiderApi(db, pushService, inventoryService) {
           };
           if (labels[status]) {
             const shortId = id.replace('order_', '#');
-            pushNotifyUser(order.user_id, labels[status], `Order ${shortId} update.`, {
+            pushService.notifyUser(order.user_id, labels[status], `Order ${shortId} update.`, {
               orderId: id,
               type: 'order_update',
             });
@@ -325,45 +312,37 @@ function createRiderApi(db, pushService, inventoryService) {
       }
     });
 
-    app.patch('/api/rider/location', (req, res) => {
+    app.patch('/api/rider/location', async (req, res) => {
       try {
-        const { riderId, latitude, longitude } = req.body || {};
-        if (!riderId || latitude == null || longitude == null) {
-          return res.status(400).json({ error: 'riderId, latitude, longitude required' });
-        }
-        const rider = getParams('SELECT id, role FROM users WHERE id = ?', [riderId]);
-        if (!rider || rider.role !== 'rider') {
-          return res.status(403).json({ error: 'Not a rider account' });
+        const { latitude, longitude } = req.body || {};
+        if (latitude == null || longitude == null) {
+          return res.status(400).json({ error: 'latitude, longitude required' });
         }
         const lat = Number(latitude);
         const lng = Number(longitude);
         if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
           return res.status(400).json({ error: 'Invalid coordinates' });
         }
-        const existing = getParams('SELECT rider_id FROM rider_locations WHERE rider_id = ?', [riderId]);
-        if (existing) {
-          run('UPDATE rider_locations SET latitude = ?, longitude = ?, updated_at = datetime(\'now\') WHERE rider_id = ?', [
-            lat,
-            lng,
-            riderId,
-          ]);
-        } else {
-          run('INSERT INTO rider_locations (rider_id, latitude, longitude) VALUES (?, ?, ?)', [riderId, lat, lng]);
-        }
+        await run(
+          `INSERT INTO rider_locations (rider_id, latitude, longitude) VALUES (?, ?, ?)
+           ON CONFLICT (rider_id) DO UPDATE
+           SET latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude, updated_at = now()`,
+          [req.user.id, lat, lng]
+        );
         res.json({ ok: true, latitude: lat, longitude: lng });
       } catch (e) {
         res.status(500).json({ error: String(e.message) });
       }
     });
 
-    app.get('/api/orders/:id/tracking', (req, res) => {
+    app.get('/api/orders/:id/tracking', async (req, res) => {
       try {
-        const order = getParams('SELECT * FROM orders WHERE id = ?', [req.params.id]);
-        if (!order) return res.status(404).json({ error: 'Order not found' });
+        const order = await get('SELECT * FROM orders WHERE id = ?', [req.params.id]);
+        if (!order || !canViewOrder(req, order)) return res.status(404).json({ error: 'Order not found' });
 
         let riderLocation = null;
         if (order.rider_id) {
-          riderLocation = getParams('SELECT latitude, longitude, updated_at FROM rider_locations WHERE rider_id = ?', [
+          riderLocation = await get('SELECT latitude, longitude, updated_at FROM rider_locations WHERE rider_id = ?', [
             order.rider_id,
           ]);
         }
@@ -385,7 +364,7 @@ function createRiderApi(db, pushService, inventoryService) {
     });
   }
 
-  return { registerRoutes, notifyRidersNewOrder };
+  return { registerRoutes };
 }
 
-module.exports = { createRiderApi };
+module.exports = { createRiderApi, canViewOrder };

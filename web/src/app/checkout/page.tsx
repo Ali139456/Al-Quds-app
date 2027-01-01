@@ -88,7 +88,7 @@ export default function CheckoutPage() {
     const addressLine = [deliveryPin.addressLine, houseStreet.trim(), instructions.trim()]
       .filter(Boolean)
       .join(', ');
-    const orderId = `order_${Date.now()}`;
+    const orderId = `order_${Date.now()}${Math.floor(100000 + Math.random() * 900000)}`;
     const userId = user?.id || 'guest';
 
     setPlacing(true);

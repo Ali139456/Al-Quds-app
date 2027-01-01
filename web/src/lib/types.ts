@@ -32,6 +32,7 @@ export type User = {
   name: string;
   phone?: string;
   role?: 'customer' | 'rider';
+  token?: string;
 };
 
 export type Banner = {

@@ -1,29 +1,29 @@
-const path = require('path');
-const fs = require('fs');
+const { requireUser } = require('./auth');
+const { canViewOrder } = require('./rider-api');
 
-function registerV2Routes(app, db, uploadPayment) {
-  const { run, all, get, allParams, getParams } = db;
+function registerV2Routes(app, db) {
+  const { run, all, get } = db;
 
-  function getSettings() {
-    const rows = all('SELECT key, value FROM app_settings');
+  async function getSettings() {
+    const rows = await all('SELECT key, value FROM app_settings');
     const s = {};
     rows.forEach((r) => (s[r.key] = r.value));
     return s;
   }
 
-  function setSetting(key, value) {
-    run('INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, datetime("now"))', [
+  async function setSetting(key, value) {
+    await run('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()', [
       key,
       String(value),
     ]);
   }
 
   // --- Public settings ---
-  app.get('/api/settings', (req, res) => {
+  app.get('/api/settings', async (req, res) => {
     try {
-      const s = getSettings();
-      const zones = all('SELECT id, name, delivery_fee, eta_min, eta_max FROM delivery_zones WHERE active = 1');
-      const promos = all('SELECT id, title, type, value, min_order, description FROM promotions WHERE active = 1');
+      const s = await getSettings();
+      const zones = await all('SELECT id, name, delivery_fee, eta_min, eta_max FROM delivery_zones WHERE active = 1');
+      const promos = await all('SELECT id, title, type, value, min_order, description FROM promotions WHERE active = 1');
       res.json({
         freeDeliveryMin: Number(s.free_delivery_min) || 1500,
         defaultDeliveryFee: Number(s.default_delivery_fee) || 0,
@@ -53,11 +53,11 @@ function registerV2Routes(app, db, uploadPayment) {
   });
 
   // --- Coupon validate ---
-  app.post('/api/coupons/validate', (req, res) => {
+  app.post('/api/coupons/validate', async (req, res) => {
     try {
       const { code, subtotal, userId, isFirstOrder } = req.body || {};
       if (!code) return res.status(400).json({ error: 'Code required' });
-      const coupon = getParams('SELECT * FROM coupons WHERE UPPER(code) = UPPER(?) AND active = 1', [
+      const coupon = await get('SELECT * FROM coupons WHERE UPPER(code) = UPPER(?) AND active = 1', [
         String(code).trim(),
       ]);
       if (!coupon) return res.json({ valid: false, error: 'Invalid coupon code' });
@@ -96,12 +96,12 @@ function registerV2Routes(app, db, uploadPayment) {
   });
 
   // --- Order detail ---
-  app.get('/api/orders/:id', (req, res) => {
+  app.get('/api/orders/:id', async (req, res) => {
     try {
-      const order = getParams('SELECT * FROM orders WHERE id = ?', [req.params.id]);
-      if (!order) return res.status(404).json({ error: 'Not found' });
-      const items = allParams(
-        'SELECT food_id, name, price, quantity, variety, addons, image, special_instructions, spice_level FROM order_items WHERE order_id = ?',
+      const order = await get('SELECT * FROM orders WHERE id = ?', [req.params.id]);
+      if (!order || !canViewOrder(req, order)) return res.status(404).json({ error: 'Not found' });
+      const items = await all(
+        'SELECT food_id, name, price, quantity, variety, addons, image, special_instructions, spice_level FROM order_items WHERE order_id = ? ORDER BY id',
         [req.params.id]
       );
       order.items = items.map((it) => ({
@@ -122,11 +122,13 @@ function registerV2Routes(app, db, uploadPayment) {
   });
 
   // --- Rate order ---
-  app.post('/api/orders/:id/rate', (req, res) => {
+  app.post('/api/orders/:id/rate', async (req, res) => {
     try {
       const { rating, comment } = req.body || {};
       if (!rating || rating < 1 || rating > 5) return res.status(400).json({ error: 'Rating 1-5 required' });
-      run('UPDATE orders SET rating = ?, rating_comment = ? WHERE id = ?', [
+      const order = await get('SELECT user_id, rider_id FROM orders WHERE id = ?', [req.params.id]);
+      if (!order || !canViewOrder(req, order)) return res.status(404).json({ error: 'Not found' });
+      await run('UPDATE orders SET rating = ?, rating_comment = ? WHERE id = ?', [
         rating,
         comment || null,
         req.params.id,
@@ -138,13 +140,13 @@ function registerV2Routes(app, db, uploadPayment) {
   });
 
   // --- General feedback ---
-  app.post('/api/feedback', (req, res) => {
+  app.post('/api/feedback', async (req, res) => {
     try {
-      const { rating, comment, userId, email } = req.body || {};
+      const { rating, comment, email } = req.body || {};
       if (!rating || rating < 1 || rating > 5) return res.status(400).json({ error: 'Rating 1-5 required' });
-      run('INSERT INTO feedback (user_id, user_email, rating, comment) VALUES (?, ?, ?, ?)', [
-        userId || null,
-        email || null,
+      await run('INSERT INTO feedback (user_id, user_email, rating, comment) VALUES (?, ?, ?, ?)', [
+        req.user?.id || null,
+        req.user?.email || email || null,
         rating,
         comment || null,
       ]);
@@ -155,46 +157,31 @@ function registerV2Routes(app, db, uploadPayment) {
   });
 
   // --- Push token ---
-  app.post('/api/push-token', (req, res) => {
+  app.post('/api/push-token', requireUser, async (req, res) => {
     try {
-      const { userId, token, platform } = req.body || {};
+      const { token, platform } = req.body || {};
       if (!token) return res.status(400).json({ error: 'token required' });
-      if (!userId || userId === 'guest') {
-        return res.status(400).json({ error: 'userId required — log in and enable notifications in the app' });
-      }
-      const existing = getParams('SELECT id FROM push_tokens WHERE token = ?', [token]);
-      if (existing) {
-        run('UPDATE push_tokens SET user_id = ?, platform = ? WHERE token = ?', [
-          userId,
-          platform || 'unknown',
-          token,
-        ]);
-      } else {
-        run('INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, ?)', [
-          userId,
-          token,
-          platform || 'unknown',
-        ]);
-      }
-      const countRow = getParams('SELECT COUNT(*) as c FROM push_tokens WHERE user_id = ?', [userId]);
-      res.json({ ok: true, registered: true, tokenCount: Number(countRow?.c) || 1 });
+      await run(
+        `INSERT INTO push_tokens (user_id, token, platform) VALUES (?, ?, ?)
+         ON CONFLICT (token) DO UPDATE SET user_id = EXCLUDED.user_id, platform = EXCLUDED.platform`,
+        [req.user.id, token, platform || 'unknown']
+      );
+      const count = await get('SELECT COUNT(*) AS c FROM push_tokens WHERE user_id = ?', [req.user.id]);
+      res.json({ ok: true, registered: true, tokenCount: count.c });
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
 
   // --- Loyalty ---
-  app.get('/api/loyalty/:userId', (req, res) => {
+  app.get('/api/loyalty/:userId', requireUser, async (req, res) => {
     try {
-      let acc = getParams('SELECT * FROM loyalty_accounts WHERE user_id = ?', [req.params.userId]);
-      if (!acc) {
-        const refCode = 'AQ' + req.params.userId.slice(-6).toUpperCase();
-        run('INSERT INTO loyalty_accounts (user_id, referral_code) VALUES (?, ?)', [
-          req.params.userId,
-          refCode,
-        ]);
-        acc = getParams('SELECT * FROM loyalty_accounts WHERE user_id = ?', [req.params.userId]);
-      }
+      const userId = req.user.id;
+      await run('INSERT INTO loyalty_accounts (user_id, referral_code) VALUES (?, ?) ON CONFLICT DO NOTHING', [
+        userId,
+        'AQ' + userId.slice(-6).toUpperCase(),
+      ]);
+      const acc = await get('SELECT * FROM loyalty_accounts WHERE user_id = ?', [userId]);
       res.json({
         points: Number(acc.points),
         lifetimePoints: Number(acc.lifetime_points),
@@ -209,12 +196,11 @@ function registerV2Routes(app, db, uploadPayment) {
   });
 
   // --- Notifications ---
-  app.get('/api/notifications', (req, res) => {
+  app.get('/api/notifications', requireUser, async (req, res) => {
     try {
-      const userId = req.query.userId || 'guest';
-      const rows = allParams(
+      const rows = await all(
         'SELECT id, title, body, read, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
-        [userId]
+        [req.user.id]
       );
       res.json(rows);
     } catch (e) {
@@ -222,41 +208,28 @@ function registerV2Routes(app, db, uploadPayment) {
     }
   });
 
-  app.patch('/api/notifications/:id/read', (req, res) => {
+  app.patch('/api/notifications/:id/read', requireUser, async (req, res) => {
     try {
-      run('UPDATE notifications SET read = 1 WHERE id = ?', [req.params.id]);
+      await run('UPDATE notifications SET read = 1 WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
       res.json({ ok: true });
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
 
-  app.patch('/api/notifications/read-all', (req, res) => {
+  app.patch('/api/notifications/read-all', requireUser, async (req, res) => {
     try {
-      const userId = req.body?.userId || req.query.userId || 'guest';
-      run('UPDATE notifications SET read = 1 WHERE user_id = ? AND read = 0', [userId]);
+      await run('UPDATE notifications SET read = 1 WHERE user_id = ? AND read = 0', [req.user.id]);
       res.json({ ok: true });
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
-
-  // --- Payment proof upload ---
-  if (uploadPayment) {
-    app.post('/api/payment-proof', (req, res, next) => {
-      uploadPayment.single('image')(req, res, (err) => {
-        if (err) return res.status(400).json({ error: err.message });
-        if (!req.file) return res.status(400).json({ error: 'No file' });
-        const url = '/uploads/payments/' + req.file.filename;
-        res.json({ url });
-      });
-    });
-  }
 
   // --- Featured menu ---
-  app.get('/api/menu/featured', (req, res) => {
+  app.get('/api/menu/featured', async (req, res) => {
     try {
-      const rows = all('SELECT id, name, price, image, category, rating FROM menu_items WHERE featured = 1 AND in_stock = 1 LIMIT 12');
+      const rows = await all('SELECT id, name, price, image, category, rating FROM menu_items WHERE featured = 1 AND in_stock = 1 LIMIT 12');
       res.json(rows);
     } catch (e) {
       res.json([]);
@@ -265,20 +238,25 @@ function registerV2Routes(app, db, uploadPayment) {
 
   // ============ ADMIN v2 ============
 
-  app.get('/api/admin/coupons', (req, res) => {
+  app.get('/api/admin/coupons', async (req, res) => {
     try {
-      res.json(all('SELECT * FROM coupons ORDER BY created_at DESC'));
+      res.json(await all('SELECT * FROM coupons ORDER BY created_at DESC'));
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
 
-  app.post('/api/admin/coupons', (req, res) => {
+  app.post('/api/admin/coupons', async (req, res) => {
     try {
       const b = req.body || {};
       const id = b.id || 'coupon_' + Date.now();
-      run(
-        `INSERT OR REPLACE INTO coupons (id, code, type, value, min_order, max_uses, first_order_only, free_delivery, valid_until, active, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      await run(
+        `INSERT INTO coupons (id, code, type, value, min_order, max_uses, first_order_only, free_delivery, valid_until, active, description)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+           code = EXCLUDED.code, type = EXCLUDED.type, value = EXCLUDED.value, min_order = EXCLUDED.min_order,
+           max_uses = EXCLUDED.max_uses, first_order_only = EXCLUDED.first_order_only, free_delivery = EXCLUDED.free_delivery,
+           valid_until = EXCLUDED.valid_until, active = EXCLUDED.active, description = EXCLUDED.description`,
         [
           id,
           String(b.code).toUpperCase(),
@@ -299,59 +277,59 @@ function registerV2Routes(app, db, uploadPayment) {
     }
   });
 
-  app.patch('/api/admin/coupons/:id', (req, res) => {
+  app.patch('/api/admin/coupons/:id', async (req, res) => {
     try {
       const active = req.body?.active === 1 || req.body?.active === true || req.body?.active === '1' ? 1 : 0;
-      run('UPDATE coupons SET active = ? WHERE id = ?', [active, req.params.id]);
+      await run('UPDATE coupons SET active = ? WHERE id = ?', [active, req.params.id]);
       res.json({ ok: true, active });
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
 
-  app.delete('/api/admin/coupons/:id', (req, res) => {
+  app.delete('/api/admin/coupons/:id', async (req, res) => {
     try {
-      run('UPDATE coupons SET active = 0 WHERE id = ?', [req.params.id]);
+      await run('UPDATE coupons SET active = 0 WHERE id = ?', [req.params.id]);
       res.json({ ok: true });
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
 
-  app.get('/api/admin/settings', (req, res) => {
+  app.get('/api/admin/settings', async (req, res) => {
     try {
-      res.json(getSettings());
+      res.json(await getSettings());
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
 
-  app.patch('/api/admin/settings', (req, res) => {
+  app.patch('/api/admin/settings', async (req, res) => {
     try {
       const body = req.body || {};
-      for (const [k, v] of Object.entries(body)) setSetting(k, v);
+      for (const [k, v] of Object.entries(body)) await setSetting(k, v);
       res.json({ ok: true });
     } catch (e) {
       res.status(500).json({ error: String(e.message) });
     }
   });
 
-  app.get('/api/admin/reports', (req, res) => {
+  app.get('/api/admin/reports', async (req, res) => {
     try {
-      const totalOrders = get('SELECT COUNT(*) as c, SUM(total) as revenue FROM orders');
-      const todayOrders = get(
-        "SELECT COUNT(*) as c, SUM(total) as revenue FROM orders WHERE date(created_at) = date('now')"
+      const totalOrders = await get('SELECT COUNT(*) as c, SUM(total) as revenue FROM orders');
+      const todayOrders = await get(
+        "SELECT COUNT(*) as c, SUM(total) as revenue FROM orders WHERE (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date"
       );
-      const topItems = all(`
+      const topItems = await all(`
         SELECT oi.name, SUM(oi.quantity) as qty, SUM(oi.price * oi.quantity) as revenue
         FROM order_items oi GROUP BY oi.name ORDER BY qty DESC LIMIT 10
       `);
-      const couponUsage = all(`
+      const couponUsage = await all(`
         SELECT coupon_code, COUNT(*) as uses, SUM(discount_amount) as saved
         FROM orders WHERE coupon_code IS NOT NULL AND coupon_code != ''
         GROUP BY coupon_code ORDER BY uses DESC
       `);
-      const statusBreakdown = all('SELECT status, COUNT(*) as c FROM orders GROUP BY status');
+      const statusBreakdown = await all('SELECT status, COUNT(*) as c FROM orders GROUP BY status');
       res.json({
         totalOrders: Number(totalOrders?.c) || 0,
         totalRevenue: Number(totalOrders?.revenue) || 0,
@@ -366,18 +344,18 @@ function registerV2Routes(app, db, uploadPayment) {
     }
   });
 
-  app.get('/api/admin/delivery-zones', (req, res) => {
+  app.get('/api/admin/delivery-zones', async (req, res) => {
     try {
-      res.json(all('SELECT * FROM delivery_zones ORDER BY name'));
+      res.json(await all('SELECT * FROM delivery_zones ORDER BY name'));
     } catch (e) {
       res.json([]);
     }
   });
 
-  app.patch('/api/admin/delivery-zones/:id', (req, res) => {
+  app.patch('/api/admin/delivery-zones/:id', async (req, res) => {
     try {
       const { delivery_fee, active, eta_min, eta_max } = req.body || {};
-      run('UPDATE delivery_zones SET delivery_fee = ?, active = ?, eta_min = ?, eta_max = ? WHERE id = ?', [
+      await run('UPDATE delivery_zones SET delivery_fee = ?, active = ?, eta_min = ?, eta_max = ? WHERE id = ?', [
         delivery_fee ?? 0,
         active !== false ? 1 : 0,
         eta_min ?? 25,
@@ -390,9 +368,9 @@ function registerV2Routes(app, db, uploadPayment) {
     }
   });
 
-  app.patch('/api/admin/menu/:id/featured', (req, res) => {
+  app.patch('/api/admin/menu/:id/featured', async (req, res) => {
     try {
-      run('UPDATE menu_items SET featured = ? WHERE id = ?', [req.body.featured ? 1 : 0, req.params.id]);
+      await run('UPDATE menu_items SET featured = ? WHERE id = ?', [req.body.featured ? 1 : 0, req.params.id]);
       res.json({ ok: true });
     } catch (e) {
       res.status(500).json({ error: String(e.message) });

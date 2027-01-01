@@ -6,6 +6,7 @@ import { Text } from '@/components/Themed';
 import Colors from '@/constants/Colors';
 import { useColorScheme } from '@/components/useColorScheme';
 import { useOrderHistory } from '@/contexts/OrderHistoryContext';
+import { useAuth } from '@/contexts/AuthContext';
 import { useCart } from '@/contexts/CartContext';
 import { useMenu } from '@/contexts/MenuContext';
 import { useSettings } from '@/contexts/SettingsContext';
@@ -15,6 +16,7 @@ import OrderTrackingStepper from '@/components/OrderTrackingStepper';
 import OrderTrackingMap from '@/components/OrderTrackingMap';
 import { orderToCartLines } from '@/utils/reorder';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 import { toast } from '@/contexts/ToastContext';
 import { useOrderTracking } from '@/hooks/useOrderTracking';
 import { distanceKm, estimateDeliveryMinutes } from '@/utils/geo';
@@ -56,6 +58,7 @@ export default function OrderDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const colorScheme = useColorScheme();
   const colors = Colors[colorScheme ?? 'light'];
+  const { user } = useAuth();
   const { orders, refreshOrderHistory } = useOrderHistory();
   const { addItem, clearCart } = useCart();
   const { getFoodById } = useMenu();
@@ -81,14 +84,14 @@ export default function OrderDetailScreen() {
   useEffect(() => {
     if (localOrder || !id || !API_BASE_URL) return;
     setFetching(true);
-    fetch(`${API_BASE_URL}/api/orders/${id}`)
+    apiFetch(`/api/orders/${id}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data) setFetchedOrder(mapApiOrderDetail(data));
       })
       .catch(() => {})
       .finally(() => setFetching(false));
-  }, [localOrder, id]);
+  }, [localOrder, id, user?.id]);
 
   const etaMinutes = useMemo(() => {
     if (
@@ -136,11 +139,12 @@ export default function OrderDetailScreen() {
   const handleRate = async () => {
     if (!order || !rating || !API_BASE_URL) return;
     try {
-      await fetch(`${API_BASE_URL}/api/orders/${order.id}/rate`, {
+      const res = await apiFetch(`/api/orders/${order.id}/rate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rating, comment }),
       });
+      if (!res.ok) throw new Error('Rating refused');
       toast.success('Thanks for your feedback!', 'Rated');
     } catch (_) {
       toast.error('Could not submit rating.', 'Error');

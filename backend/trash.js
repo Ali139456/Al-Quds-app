@@ -10,9 +10,9 @@ const TYPE_LABELS = {
   rider: 'Rider',
 };
 
-function createTrashService({ run, all, get, getParams, allParams }) {
-  function moveToTrash(entityType, entityId, title, payload) {
-    run(
+function createTrashService({ run, all, get, transaction }) {
+  function moveToTrash(tx, entityType, entityId, title, payload) {
+    return tx.run(
       'INSERT INTO admin_trash (entity_type, entity_id, title, payload) VALUES (?, ?, ?, ?)',
       [entityType, String(entityId), String(title || entityId), JSON.stringify(payload)]
     );
@@ -26,8 +26,8 @@ function createTrashService({ run, all, get, getParams, allParams }) {
     return Math.max(0, Math.ceil((purgeMs - Date.now()) / (24 * 60 * 60 * 1000)));
   }
 
-  function listTrash() {
-    const rows = all('SELECT * FROM admin_trash ORDER BY deleted_at DESC');
+  async function listTrash() {
+    const rows = await all('SELECT * FROM admin_trash ORDER BY deleted_at DESC');
     return rows.map((row) => ({
       id: row.id,
       entityType: row.entity_type,
@@ -39,12 +39,13 @@ function createTrashService({ run, all, get, getParams, allParams }) {
     }));
   }
 
-  function getTrashItem(trashId) {
-    const row = getParams('SELECT * FROM admin_trash WHERE id = ?', [trashId]);
+  async function getTrashItem(trashId) {
+    const row = await get('SELECT * FROM admin_trash WHERE id = ?', [trashId]);
     if (!row) return null;
     let payload;
     try {
       payload = JSON.parse(row.payload);
+      delete payload.password_hash;
     } catch (_) {
       payload = null;
     }
@@ -60,157 +61,123 @@ function createTrashService({ run, all, get, getParams, allParams }) {
     };
   }
 
-  function insertRow(table, row, omitKeys = []) {
-    const keys = Object.keys(row).filter(
-      (k) => row[k] !== undefined && !omitKeys.includes(k) && k !== 'undefined'
-    );
-    if (!keys.length) return;
-    const cols = keys.join(', ');
-    const placeholders = keys.map(() => '?').join(', ');
-    run(
-      `INSERT OR REPLACE INTO ${table} (${cols}) VALUES (${placeholders})`,
+  function insertRow(tx, table, row, omitKeys = []) {
+    const keys = Object.keys(row).filter((k) => /^[a-z_]+$/.test(k) && !omitKeys.includes(k));
+    const updates = keys.filter((k) => k !== 'id').map((k) => `${k} = EXCLUDED.${k}`);
+    return tx.run(
+      `INSERT INTO ${table} (${keys.join(', ')}) VALUES (${keys.map(() => '?').join(', ')})
+       ON CONFLICT (id) DO UPDATE SET ${updates.join(', ')}`,
       keys.map((k) => row[k])
     );
   }
 
+  const TABLES = {
+    category: 'menu_categories',
+    menu_item: 'menu_items',
+    addon: 'addons',
+    banner: 'banners',
+    deal: 'deals',
+    rider: 'users',
+  };
+
   function restore(trashId) {
-    const row = getParams('SELECT * FROM admin_trash WHERE id = ?', [trashId]);
-    if (!row) return { ok: false, error: 'Trash item not found' };
+    return transaction(async (tx) => {
+      const row = await tx.get('SELECT * FROM admin_trash WHERE id = ? FOR UPDATE', [trashId]);
+      if (!row) return { ok: false, error: 'Trash item not found' };
 
-    let payload;
-    try {
-      payload = JSON.parse(row.payload);
-    } catch (_) {
-      return { ok: false, error: 'Invalid trash data' };
-    }
+      let payload;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch (_) {
+        return { ok: false, error: 'Invalid trash data' };
+      }
 
-    switch (row.entity_type) {
-      case 'category':
-        insertRow('menu_categories', payload);
-        break;
-      case 'menu_item':
-        insertRow('menu_items', payload);
-        break;
-      case 'addon':
-        insertRow('addons', payload);
-        break;
-      case 'banner':
-        insertRow('banners', payload);
-        break;
-      case 'deal':
-        insertRow('deals', payload);
-        break;
-      case 'order': {
+      if (row.entity_type === 'order') {
         const { order, items } = payload;
         if (!order) return { ok: false, error: 'Missing order data' };
-        insertRow('orders', order);
-        if (Array.isArray(items)) {
-          for (const item of items) {
-            insertRow('order_items', item, ['id']);
-          }
-        }
-        break;
-      }
-      case 'rider':
-        insertRow('users', payload);
-        break;
-      default:
+        await insertRow(tx, 'orders', order);
+        for (const item of items || []) await insertRow(tx, 'order_items', item, ['id']);
+      } else if (TABLES[row.entity_type]) {
+        await insertRow(tx, TABLES[row.entity_type], payload);
+      } else {
         return { ok: false, error: 'Unknown item type' };
-    }
+      }
 
-    run('DELETE FROM admin_trash WHERE id = ?', [trashId]);
-    return { ok: true, entityType: row.entity_type, entityId: row.entity_id };
+      await tx.run('DELETE FROM admin_trash WHERE id = ?', [trashId]);
+      return { ok: true, entityType: row.entity_type, entityId: row.entity_id };
+    });
   }
 
   function purgeExpired() {
-    const expired = all(
-      `SELECT id FROM admin_trash WHERE datetime(deleted_at) <= datetime('now', '-${TRASH_RETENTION_DAYS} days')`
-    );
-    for (const row of expired) {
-      run('DELETE FROM admin_trash WHERE id = ?', [row.id]);
-    }
-    return expired.length;
+    return run(`DELETE FROM admin_trash WHERE deleted_at <= now() - interval '${TRASH_RETENTION_DAYS} days'`);
   }
 
   function startAutoPurge(intervalMs = 60 * 60 * 1000) {
-    purgeExpired();
-    return setInterval(() => {
-      const n = purgeExpired();
-      if (n > 0) console.log(`  Trash: permanently removed ${n} item(s) older than ${TRASH_RETENTION_DAYS} days`);
-    }, intervalMs);
+    const purge = async () => {
+      try {
+        const n = await purgeExpired();
+        if (n > 0) console.log(`  Trash: permanently removed ${n} item(s) older than ${TRASH_RETENTION_DAYS} days`);
+      } catch (err) {
+        console.error('Trash purge failed:', err.message);
+      }
+    };
+    purge();
+    return setInterval(purge, intervalMs);
   }
 
-  function softDeleteCategory(id) {
-    const cat = getParams('SELECT * FROM menu_categories WHERE id = ?', [id]);
-    if (!cat) return { ok: false, status: 404, error: 'Category not found' };
-    const used = getParams('SELECT COUNT(*) as c FROM menu_items WHERE category = ?', [id]);
-    if (Number(used?.c) > 0) {
-      return { ok: false, status: 409, error: 'Cannot delete — menu items still use this category' };
-    }
-    moveToTrash('category', id, cat.name || id, cat);
-    run('DELETE FROM menu_categories WHERE id = ?', [id]);
-    return { ok: true, id };
+  /** Move one row to the trash and delete it, in one transaction. */
+  function softDelete(type, id, { notFound, title, check }) {
+    const table = TABLES[type];
+    return transaction(async (tx) => {
+      const row = await tx.get(`SELECT * FROM ${table} WHERE id = ? FOR UPDATE`, [id]);
+      const problem = row ? check && (await check(tx, row)) : { status: 404, error: notFound };
+      if (problem) return { ok: false, ...problem };
+      await moveToTrash(tx, type, id, title(row), row);
+      await tx.run(`DELETE FROM ${table} WHERE id = ?`, [id]);
+      return { ok: true, id };
+    });
   }
 
-  function softDeleteMenuItem(id) {
-    const item = getParams('SELECT * FROM menu_items WHERE id = ?', [id]);
-    if (!item) return { ok: false, status: 404, error: 'Menu item not found' };
-    moveToTrash('menu_item', id, item.name || id, item);
-    run('DELETE FROM menu_items WHERE id = ?', [id]);
-    return { ok: true, id };
-  }
-
-  function softDeleteAddon(id) {
-    const addon = getParams('SELECT * FROM addons WHERE id = ?', [id]);
-    if (!addon) return { ok: false, status: 404, error: 'Add-on not found' };
-    moveToTrash('addon', id, addon.name || id, addon);
-    run('DELETE FROM addons WHERE id = ?', [id]);
-    return { ok: true, id };
-  }
-
-  function softDeleteBanner(id) {
-    const banner = getParams('SELECT * FROM banners WHERE id = ?', [id]);
-    if (!banner) return { ok: false, status: 404, error: 'Banner not found' };
-    moveToTrash('banner', id, banner.title || `Banner #${id}`, banner);
-    run('DELETE FROM banners WHERE id = ?', [id]);
-    return { ok: true, id };
-  }
-
-  function softDeleteDeal(id) {
-    const deal = getParams('SELECT * FROM deals WHERE id = ?', [id]);
-    if (!deal) return { ok: false, status: 404, error: 'Deal not found' };
-    moveToTrash('deal', id, deal.title || id, deal);
-    run('DELETE FROM deals WHERE id = ?', [id]);
-    return { ok: true, id };
-  }
+  const softDeleteCategory = (id) =>
+    softDelete('category', id, {
+      notFound: 'Category not found',
+      title: (c) => c.name,
+      check: async (tx) =>
+        (await tx.get('SELECT 1 AS used FROM menu_items WHERE category = ? LIMIT 1', [id])) && {
+          status: 409,
+          error: 'Cannot delete — menu items still use this category',
+        },
+    });
+  const softDeleteMenuItem = (id) =>
+    softDelete('menu_item', id, { notFound: 'Menu item not found', title: (m) => m.name });
+  const softDeleteAddon = (id) => softDelete('addon', id, { notFound: 'Add-on not found', title: (a) => a.name });
+  const softDeleteBanner = (id) =>
+    softDelete('banner', id, { notFound: 'Banner not found', title: (b) => b.title || `Banner #${id}` });
+  const softDeleteDeal = (id) => softDelete('deal', id, { notFound: 'Deal not found', title: (d) => d.title });
+  const softDeleteRider = (id) =>
+    softDelete('rider', id, {
+      notFound: 'Rider not found',
+      title: (r) => r.name || r.phone,
+      check: async (tx, rider) => {
+        if (rider.role !== 'rider') return { status: 404, error: 'Rider not found' };
+        await tx.run('DELETE FROM rider_locations WHERE rider_id = ?', [id]);
+        await tx.run('DELETE FROM push_tokens WHERE user_id = ?', [id]);
+        await tx.run('DELETE FROM notifications WHERE user_id = ?', [id]);
+        return null;
+      },
+    });
 
   function softDeleteOrder(id) {
-    const order = getParams('SELECT * FROM orders WHERE id = ?', [id]);
-    if (!order) return { ok: false, status: 404, error: 'Order not found' };
-    const items = allParams('SELECT * FROM order_items WHERE order_id = ? ORDER BY id', [id]);
-    moveToTrash('order', id, order.customer_name ? `Order ${id} · ${order.customer_name}` : `Order ${id}`, {
-      order,
-      items,
+    return transaction(async (tx) => {
+      const order = await tx.get('SELECT * FROM orders WHERE id = ? FOR UPDATE', [id]);
+      if (!order) return { ok: false, status: 404, error: 'Order not found' };
+      const items = await tx.all('SELECT * FROM order_items WHERE order_id = ? ORDER BY id', [id]);
+      const title = order.customer_name ? `Order ${id} · ${order.customer_name}` : `Order ${id}`;
+      await moveToTrash(tx, 'order', id, title, { order, items });
+      await tx.run('DELETE FROM coupon_uses WHERE order_id = ?', [id]);
+      await tx.run('DELETE FROM orders WHERE id = ?', [id]); // its items go with it
+      return { ok: true, id };
     });
-    try {
-      run('DELETE FROM coupon_uses WHERE order_id = ?', [id]);
-    } catch (_) {}
-    run('DELETE FROM order_items WHERE order_id = ?', [id]);
-    run('DELETE FROM orders WHERE id = ?', [id]);
-    return { ok: true, id };
-  }
-
-  function softDeleteRider(id) {
-    const rider = getParams('SELECT * FROM users WHERE id = ?', [id]);
-    if (!rider || rider.role !== 'rider') {
-      return { ok: false, status: 404, error: 'Rider not found' };
-    }
-    moveToTrash('rider', id, rider.name || rider.phone || id, rider);
-    run('DELETE FROM rider_locations WHERE rider_id = ?', [id]);
-    run('DELETE FROM push_tokens WHERE user_id = ?', [id]);
-    run('DELETE FROM notifications WHERE user_id = ?', [id]);
-    run('DELETE FROM users WHERE id = ?', [id]);
-    return { ok: true, id };
   }
 
   return {

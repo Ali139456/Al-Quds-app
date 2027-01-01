@@ -67,13 +67,9 @@ export function PushNotificationsProvider({ children }: { children: React.ReactN
     if (!user?.id || !expoPushToken || Platform.OS === 'web') return;
     const key = `${user.id}:${expoPushToken}`;
     if (lastSyncedKey.current === key) return;
-    const ok = await syncPushTokenToBackend(user.id, expoPushToken, {
-      email: user.email,
-      name: user.name,
-      phone: user.phone,
-    });
+    const ok = await syncPushTokenToBackend(user.id, expoPushToken);
     if (ok) lastSyncedKey.current = key;
-  }, [user?.id, user?.email, user?.name, user?.phone, expoPushToken]);
+  }, [user?.id, expoPushToken]);
 
   useEffect(() => {
     if (Platform.OS === 'web') {

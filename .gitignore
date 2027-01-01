@@ -43,3 +43,6 @@ yarn-error.*
 
 # backend SQLite (created by npm run init-db or first start)
 /backend/data/*.db
+
+# uploaded payment screenshots (kept in Supabase Storage)
+/backend/uploads/payments/

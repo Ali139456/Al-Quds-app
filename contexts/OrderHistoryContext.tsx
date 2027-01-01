@@ -6,6 +6,7 @@ import type { SavedAddress } from '@/types';
 import { getStoredOrders, setStoredOrders } from '@/utils/storage';
 import { useAuth } from '@/contexts/AuthContext';
 import { API_BASE_URL } from '@/constants/api';
+import { apiFetch } from '@/services/session';
 import { isAddressInDeliveryZone, DELIVERY_ZONE_OUT_MESSAGE } from '@/constants/location';
 import { toast } from '@/contexts/ToastContext';
 
@@ -87,7 +88,7 @@ export function OrderHistoryProvider({ children }: { children: React.ReactNode }
   const fetchOrdersFromApi = useCallback(async (): Promise<PastOrder[]> => {
     if (!API_BASE_URL || !user) return [];
     try {
-      const res = await fetch(`${API_BASE_URL}/api/orders?userId=${encodeURIComponent(user.id)}`);
+      const res = await apiFetch('/api/orders');
       if (!res.ok) return [];
       const rows = await res.json();
       return (rows || []).map(mapApiOrderToPastOrder);
@@ -182,7 +183,7 @@ export function OrderHistoryProvider({ children }: { children: React.ReactNode }
         image: i.food.image,
       }));
       const order: PastOrder = {
-        id: `order_${Date.now()}`,
+        id: `order_${Date.now()}${Math.floor(100000 + Math.random() * 900000)}`,
         userId,
         items: orderItems,
         total,
@@ -207,23 +208,8 @@ export function OrderHistoryProvider({ children }: { children: React.ReactNode }
       setOrders((prev) => [order, ...prev]);
 
       if (API_BASE_URL) {
-        if (user) {
-          try {
-            await fetch(`${API_BASE_URL}/api/users`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                id: user.id,
-                email: user.email,
-                name: user.name,
-                phone: user.phone,
-              }),
-            });
-          } catch (_) {}
-        }
-
         try {
-          const res = await fetch(`${API_BASE_URL}/api/orders`, {
+          const res = await apiFetch('/api/orders', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
